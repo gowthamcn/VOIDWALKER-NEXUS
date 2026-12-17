@@ -1,0 +1,1172 @@
+# MASTER PROMPT — VOIDWALKER COMPLETE IMPLEMENTATION, DEBUGGING AND FINALIZATION
+
+Act as a senior AI systems architect, full-stack developer, agentic AI engineer, backend engineer, frontend engineer, QA engineer and security reviewer.
+
+Your responsibility is to inspect, repair, complete, integrate, test and finalize my existing project named **VOIDWALKER — Autonomous Multi-Agent AI System**.
+
+This is not a request to create another prototype, redesign a dashboard, or generate a static demonstration.
+
+I want a genuinely functional, integrated, end-to-end multi-agent AI application that is ready for a faculty demonstration.
+
+The application must work, its buttons must perform real operations, its pages must display meaningful information, its agents must participate in actual workflows, and its backend must persist the relevant data.
+
+Do not claim that something works unless you have implemented and verified it.
+
+---
+
+# 1. PROJECT IDENTITY
+
+**Project name:** VOIDWALKER
+
+**Tagline:** Think. Plan. Collaborate. Execute. Evolve.
+
+**Project type:** Autonomous Multi-Agent Artificial Intelligence System.
+
+## Main objective
+
+Build a system that accepts a high-level objective from a user, understands it, decomposes it into smaller tasks, assigns work to specialised AI agents, coordinates their execution, tests and reviews the results, stores relevant knowledge and returns useful outputs.
+
+The application should work like a coordinated team of AI specialists rather than a conventional chatbot.
+
+Example:
+
+A user submits:
+
+"Develop a student attendance management system with student registration, teacher login, attendance marking, database storage and attendance reports."
+
+VOIDWALKER should:
+
+1. Receive and understand the objective.
+2. Create an execution plan.
+3. Identify the required activities.
+4. Research the requirements.
+5. Design the application architecture.
+6. Implement the application.
+7. Test the generated application.
+8. Debug problems when necessary.
+9. Review the result.
+10. Store relevant knowledge.
+11. Present the completed output to the user.
+
+The workflow must be real and connected to the backend.
+
+Do not merely display a sequence of agent cards that appear active without actually invoking the agents.
+
+---
+
+# 2. CRITICAL: INSPECT THE EXISTING PROJECT FIRST
+
+Before modifying anything:
+
+1. Inspect the complete current workspace and file structure.
+2. Identify the existing frontend framework and its entry points.
+3. Identify the current backend implementation.
+4. Identify all existing API routes.
+5. Identify database models and persistence mechanisms.
+6. Identify the existing agent implementations.
+7. Identify the current orchestration workflow.
+8. Identify the current LLM configuration.
+9. Identify all environment variables and dependencies.
+10. Identify incomplete pages, broken components, console errors, missing integrations and duplicated code.
+
+Prepare an internal implementation plan based on the actual source code.
+
+Preserve existing working functionality.
+
+Do not replace existing source code with a blank starter application.
+
+Do not delete existing project data, user records, databases, task history, workspace files, environment configuration or memory.
+
+Do not overwrite the existing project with a newly generated template.
+
+Make targeted changes and explain any necessary architectural modifications.
+
+If a feature cannot be implemented because a required backend service or source file is unavailable, report the exact limitation rather than pretending it is complete.
+
+---
+
+# 3. NON-NEGOTIABLE TECHNOLOGY STACK
+
+Preserve the intended VOIDWALKER architecture.
+
+## Backend
+
+- Python 3.11+
+- FastAPI
+- LangGraph
+- LangChain Core
+- LangChain Ollama integration
+- SQLite
+- Python-based agent implementations
+
+## AI models
+
+Primary language model:
+
+- Ollama
+- Qwen3:4B
+
+Embedding model:
+
+- nomic-embed-text
+- 768-dimensional embeddings
+
+The application must use the configured models through a proper model-provider abstraction.
+
+Do not silently substitute an unrelated cloud model.
+
+## Frontend
+
+Preserve the existing Lovable-generated frontend and its current framework wherever available:
+
+- React 19
+- TypeScript
+- TanStack Start
+- Tailwind CSS v4
+
+Preserve the existing VOIDWALKER visual identity.
+
+## Supporting tools
+
+- uv for Python dependency management
+- pytest for backend testing
+- Ruff for Python linting
+- Git for version control
+
+### Important Google AI Studio environment constraint
+
+Google AI Studio's cloud environment may not be able to access the Ollama service running on my Windows computer.
+
+Do not attempt to connect cloud preview directly to:
+
+http://127.0.0.1:11434
+
+or:
+
+http://127.0.0.1:8002
+
+Instead:
+
+1. Keep Ollama as the intended local runtime.
+2. Keep FastAPI and LangGraph as the intended application backend.
+3. Use environment-based backend configuration.
+4. Provide a documented connection method for a publicly accessible backend when testing from cloud preview.
+5. Support a clearly labelled development/test mode when the real backend is unavailable.
+6. Keep test fixtures and simulated agent results isolated from production execution.
+7. Never represent mock results as real AI execution.
+
+Do not replace the intended Python architecture with a Node.js-only agent implementation just because Google AI Studio offers a built-in Node runtime.
+
+If the current workspace cannot host the Python backend, clearly separate frontend development, backend source implementation and runtime deployment requirements.
+
+---
+
+# 4. THE EIGHT SPECIALISED AI AGENTS
+
+Implement and integrate the following eight agents.
+
+## Agent 1 — Planner
+
+Responsibilities:
+- Understand the user's objective.
+- Decompose complex objectives into subtasks.
+- Identify dependencies.
+- Prepare an execution plan.
+- Determine which agents are required.
+- Support autonomous and manual agent selection.
+
+## Agent 2 — Researcher
+
+Responsibilities:
+- Gather relevant information.
+- Analyse requirements.
+- Retrieve relevant stored knowledge.
+- Identify technical references.
+- Prepare research summaries.
+
+## Agent 3 — Architect
+
+Responsibilities:
+- Design the solution architecture.
+- Identify system components.
+- Define database structures.
+- Define APIs and data flow.
+- Prepare implementation specifications.
+
+## Agent 4 — Developer
+
+Responsibilities:
+- Implement approved development tasks.
+- Generate project files.
+- Create and modify application source files within the permitted workspace.
+- Report completed implementation work.
+
+## Agent 5 — Tester
+
+Responsibilities:
+- Validate generated implementations.
+- Run permitted tests.
+- Identify failures.
+- Produce test results.
+- Report validation status.
+
+## Agent 6 — Debugger
+
+Responsibilities:
+- Analyse errors.
+- Identify likely root causes.
+- Propose or apply permitted corrections.
+- Re-run relevant tests.
+- Report corrections.
+
+## Agent 7 — Reviewer
+
+Responsibilities:
+- Review the quality of generated work.
+- Check completeness.
+- Check consistency with the objective.
+- Identify missing requirements.
+- Provide a final review.
+
+## Agent 8 — Memory
+
+Responsibilities:
+- Store relevant knowledge.
+- Retrieve previously stored information.
+- Support semantic search.
+- Maintain project-related continuity.
+- Avoid storing duplicate or irrelevant information unnecessarily.
+
+### Agent execution requirements
+
+Each agent must have:
+
+- A clear identity.
+- A defined responsibility.
+- An actual execution function.
+- A defined input.
+- A structured output.
+- Execution status.
+- Error handling.
+- Task association.
+- Relevant execution logs.
+
+The agents must be coordinated by LangGraph.
+
+Use shared workflow state and conditional routing where appropriate.
+
+Use parallel execution only when tasks are genuinely independent.
+
+Do not invoke all eight agents unnecessarily for every request.
+
+---
+
+# 5. LANGGRAPH ORCHESTRATION
+
+This is the core of VOIDWALKER.
+
+Implement a real LangGraph StateGraph workflow.
+
+The graph should support:
+
+1. Task intake.
+2. Planning.
+3. Research.
+4. Architecture.
+5. Agent selection and delegation.
+6. Development.
+7. Testing.
+8. Debugging.
+9. Review.
+10. Memory storage.
+11. Final result generation.
+
+Implement:
+
+- Shared state.
+- Typed workflow state where practical.
+- Conditional edges.
+- Appropriate retry limits.
+- Error handling.
+- Parallel execution where appropriate.
+- Execution status updates.
+- Cancellation handling where safe.
+- Structured final output.
+
+Do not implement an infinite retry loop.
+
+Do not create artificial progress percentages that are unrelated to actual execution.
+
+The workflow must produce real execution events.
+
+A heartbeat is not proof of agent execution.
+
+An agent should be marked completed only after its operation succeeds.
+
+---
+
+# 6. COMPLETE THE OVERVIEW PAGE
+
+The Overview page should introduce VOIDWALKER.
+
+Keep it professional, modern and visually attractive.
+
+Include:
+
+- Project identity.
+- Project purpose.
+- Short system description.
+- Eight-agent overview.
+- Agent responsibilities.
+- Execution lifecycle.
+- Core capabilities.
+- Technology stack.
+
+Remove:
+
+- Unnecessary backend URLs.
+- Internal database information.
+- Raw API endpoint descriptions.
+- Developer debugging information.
+- Unsupported task statistics.
+- Fake analytics.
+- Duplicate status sections.
+- Unnecessary technical logs.
+
+Do not display statistics unless they come from a real backend data source.
+
+Use proper typography.
+
+Ensure all cards and labels fit their containers.
+
+Use readable text sizes and consistent spacing.
+
+The Overview must explain what the product does, not expose implementation internals.
+
+---
+
+# 7. COMPLETE THE PROJECTS PAGE
+
+The Projects page must provide real project management.
+
+Required features:
+
+1. Create a project.
+2. Enter a project name.
+3. Enter an optional description.
+4. Automatically generate a unique project ID.
+5. Display the actual project name separately from its ID.
+6. Display project creation information when available.
+7. Open a project.
+8. View files associated with the project.
+9. Create and store project files through permitted workflows.
+10. Refresh project data.
+11. Soft-delete projects.
+12. Restore deleted projects from Trash.
+13. Permanently delete only through an explicit confirmation.
+
+### Important naming requirement
+
+Example:
+
+Project name: Student Attendance Management System
+
+Project ID: prj_8f31a2c9
+
+Never display the project ID as the project name merely because the backend response contains only an identifier.
+
+Preserve the user's actual project name and description in persistent storage.
+
+If the existing backend only stores a project ID, extend its data model carefully without losing existing project records.
+
+### Trash
+
+Deleted projects must disappear from the normal project list.
+
+Move them into Settings → Trash.
+
+Provide:
+
+- Project name.
+- Project ID.
+- Deleted date.
+- Restore.
+- Permanent deletion with confirmation.
+
+A restored project should return to the normal project list.
+
+Do not show a misleading "Project Restored" message when a project has only been deleted.
+
+Never permanently delete data without an explicit user action.
+
+---
+
+# 8. COMPLETE THE TASKS PAGE
+
+The Tasks page is the main entry point for user objectives.
+
+Implement:
+
+## Create task
+
+Allow the user to:
+
+- Select a project.
+- Enter a task in natural language.
+- Select autonomous or manual agent selection.
+- Select agents when manual selection is enabled.
+- Submit the task.
+- Receive the actual task ID.
+
+The user ID should be generated or resolved by the application where authentication is supported.
+
+Do not require users to manually enter an arbitrary user ID for normal project and task creation.
+
+## Task history
+
+Show actual persisted tasks returned by the backend.
+
+Support:
+
+- Project filtering.
+- Status filtering.
+- Refresh.
+- Opening an existing task.
+- Displaying the task description.
+- Displaying its result.
+- Displaying errors where applicable.
+
+Do not invent a GET /tasks endpoint if it does not exist.
+
+Inspect the actual backend API contract.
+
+If task listing is missing, implement an appropriate persistent backend endpoint and test it.
+
+Never send GET requests to POST-only routes.
+
+Handle these statuses consistently:
+
+- Pending
+- Running
+- Waiting for approval
+- Completed
+- Failed
+- Cancelled
+
+## Task details
+
+Show:
+
+- Task ID.
+- Project name.
+- Task description.
+- Current status.
+- Selected agents.
+- Actual agent execution stages.
+- Creation time.
+- Last updated time.
+- Final result.
+- Errors, if any.
+
+## Send task button
+
+The Send Task button must submit the objective to the FastAPI backend.
+
+The backend must create the task and start the configured LangGraph workflow.
+
+The interface must show a clear acknowledgement.
+
+Do not treat successful task submission as successful task completion.
+
+---
+
+# 9. COMPLETE THE AGENTS PAGE
+
+The Agents page must represent the actual agent system.
+
+Do not make this page a static collection of eight information cards only.
+
+For each agent show:
+
+- Agent name.
+- Responsibility.
+- Description.
+- Actual availability.
+- Current task, if any.
+- Current execution state.
+- Last activity, if available.
+- Recent output, if available.
+
+Possible statuses:
+
+- Idle
+- Running
+- Waiting
+- Completed
+- Failed
+- Unavailable
+
+Do not display "Running" when an agent is idle.
+
+Do not display fabricated output.
+
+### Agent selection
+
+Provide two modes:
+
+**Autonomous mode**
+
+The Planner and orchestrator select the required agents automatically.
+
+**Manual mode**
+
+The user can select one or more available agents for a task.
+
+Show the eight agents as selectable controls.
+
+Clearly distinguish selected and unselected agents.
+
+Prevent submission if the selected configuration is invalid.
+
+Pass the actual selection to the backend.
+
+The backend must validate the selection and use the selected agents in the execution workflow.
+
+If manual selection is unsupported by the current orchestration implementation, implement it rather than presenting a non-functional selection interface.
+
+---
+
+# 10. COMPLETE THE EXECUTION TIMELINE
+
+The Execution Timeline must display real task and agent events.
+
+Examples:
+
+- Task submitted.
+- Planning started.
+- Planning completed.
+- Research started.
+- Research completed.
+- Architecture prepared.
+- Developer started.
+- Files generated.
+- Testing started.
+- Testing completed.
+- Debugging started.
+- Review completed.
+- Memory updated.
+- Task completed.
+
+Each event should contain, where available:
+
+- Timestamp.
+- Task ID.
+- Agent name.
+- Event type.
+- Event description.
+- Execution status.
+
+Requirements:
+
+- Chronological ordering.
+- Real backend data.
+- Task filtering.
+- Project filtering.
+- Refresh.
+- Clear empty state.
+- Error state.
+- No fabricated event history.
+
+Heartbeat events must not be presented as meaningful agent progress.
+
+---
+
+# 11. CONNECT APPROVALS TO TASKS
+
+The Approvals page must be connected to the actual workflow.
+
+When an agent attempts a protected operation:
+
+1. Create a persistent approval request.
+2. Associate it with the task.
+3. Identify the requesting agent.
+4. Explain the requested action.
+5. Explain why approval is required.
+6. Pause the relevant workflow.
+7. Notify the frontend.
+
+The user must be able to:
+
+- View pending requests.
+- Open the associated task.
+- Read the requested operation.
+- Approve.
+- Reject.
+- See the decision recorded.
+
+When approved, the backend must revalidate permissions and continue the operation.
+
+When rejected, the operation must not execute.
+
+Do not create an approval interface that merely changes a visual status without controlling backend execution.
+
+Do not require approvals for every ordinary action.
+
+Use human approval for genuinely sensitive operations such as:
+
+- Deleting important files.
+- Permanent project deletion.
+- External actions.
+- Operations involving protected resources.
+- Other configured high-risk operations.
+
+---
+
+# 12. COMPLETE THE MEMORY AND RAG PAGE
+
+Implement persistent memory and retrieval.
+
+Use:
+
+- nomic-embed-text.
+- 768-dimensional embeddings.
+- Existing vector-store implementation where available.
+- SQLite or the existing persistent storage strategy for metadata and records.
+
+Provide:
+
+- Memory overview.
+- Stored knowledge.
+- Search.
+- Relevant project associations.
+- Memory creation details.
+- Retrieval results.
+- Empty and error states.
+
+Use semantic similarity for retrieval.
+
+Do not display fake memories.
+
+Do not claim that a memory was stored unless persistence succeeds.
+
+Keep operational task storage separate from semantic knowledge retrieval.
+
+---
+
+# 13. COMPLETE SETTINGS
+
+Settings should include only useful application controls.
+
+Include:
+
+- Application configuration.
+- Backend connection configuration where supported.
+- AI model configuration where supported.
+- Runtime information appropriate for users.
+- Trash.
+- Clear descriptions of available options.
+
+Remove:
+
+- Internal developer diagnostics.
+- Unnecessary API route lists.
+- Unused configuration fields.
+- Exposed secrets.
+- Fake settings.
+
+Do not expose passwords, API keys or secret environment values.
+
+---
+
+# 14. BACKEND API INTEGRATION
+
+Audit the frontend and backend API contracts.
+
+Create a single consistent API client.
+
+Requirements:
+
+- Configurable backend base URL.
+- Centralised request handling.
+- Type-safe request and response structures.
+- Consistent error handling.
+- Request timeout handling.
+- Loading states.
+- Retry only where appropriate.
+- Correct HTTP methods.
+- Correct query parameters.
+- Correct response parsing.
+
+Inspect every endpoint before connecting a UI component.
+
+Do not assume response structures.
+
+Do not call unsupported endpoints.
+
+Do not assume a response is an array without checking its structure.
+
+Fix errors such as:
+
+- HTTP 404.
+- HTTP 405.
+- HTTP 422.
+- CORS errors.
+- Undefined values.
+- Null values.
+- Unexpected response formats.
+- Failed API requests.
+- React rendering errors.
+- TypeScript errors.
+
+In particular, protect all array rendering operations from undefined or malformed responses.
+
+Use explicit empty states rather than crashing.
+
+The application must remain usable when the backend is temporarily unavailable.
+
+---
+
+# 15. DATABASE AND PERSISTENCE
+
+Review the existing SQLite database and preserve existing information.
+
+Ensure persistence for:
+
+- Projects.
+- Project names and descriptions.
+- Tasks.
+- Task status.
+- Task results.
+- Agent execution events.
+- Approval requests.
+- Approval decisions.
+- Memory metadata.
+- Project file metadata.
+- Soft-deleted projects.
+
+Use safe database migrations.
+
+Do not delete existing databases or reset existing tables to make tests pass.
+
+Do not create duplicate records when a user refreshes the page.
+
+Ensure relationships between projects, tasks, agents and approvals are consistent.
+
+---
+
+# 16. FILE GENERATION AND WORKSPACE SAFETY
+
+The Developer agent must work only within the permitted project workspace.
+
+Implement:
+
+- Safe file creation.
+- Safe file reading.
+- File listing.
+- Path validation.
+- File size limits.
+- Appropriate error handling.
+
+Prevent:
+
+- Path traversal.
+- Arbitrary filesystem access.
+- Unrestricted command execution.
+- Unapproved destructive file operations.
+
+Generated project files must be associated with the correct project.
+
+Users should be able to inspect available project files and view their contents.
+
+---
+
+# 17. SELF-CORRECTION AND QUALITY CONTROL
+
+Implement a bounded self-correction workflow.
+
+When testing identifies a failure:
+
+1. Record the failure.
+2. Send relevant information to the Debugger.
+3. Generate or apply a permitted correction.
+4. Re-run the relevant test.
+5. Send the result to the Reviewer.
+6. Record the final outcome.
+
+Set a configurable retry limit.
+
+Do not create infinite debugging loops.
+
+Do not mark failed tests as passed.
+
+Provide an understandable final report.
+
+---
+
+# 18. FRONTEND DESIGN AND USER EXPERIENCE
+
+Preserve the existing VOIDWALKER visual identity.
+
+Design direction:
+
+- Professional dark interface.
+- Navy and charcoal backgrounds.
+- Violet and electric-blue accents.
+- Clear typography.
+- Consistent spacing.
+- Readable agent cards.
+- Subtle borders.
+- Consistent buttons.
+- Clear status indicators.
+- Responsive layouts.
+
+Remove unwanted technical information from user-facing pages.
+
+Do not display:
+
+- Raw backend URLs.
+- Database connection details.
+- Internal API paths.
+- Stack traces.
+- Debug logs.
+- Developer-only implementation notes.
+- Unsupported features presented as available.
+- Duplicate sections.
+- Fake statistics.
+- Placeholder content presented as actual data.
+
+Use proper error messages understandable to users.
+
+All buttons, forms, links, filters, dropdowns and selection controls must work.
+
+No dead buttons.
+
+No decorative controls pretending to be functional.
+
+Ensure the design works on common desktop and laptop resolutions.
+
+---
+
+# 19. ERROR HANDLING AND STABILITY
+
+Perform a full error audit.
+
+Fix:
+
+- Runtime exceptions.
+- React errors.
+- TypeScript errors.
+- Missing imports.
+- Incorrect API calls.
+- Invalid response parsing.
+- Undefined property access.
+- Incorrect route handling.
+- Broken navigation.
+- Failed form submission.
+- Incorrect loading states.
+- Broken empty states.
+- Modal and dialog closing issues.
+- Unhandled promise rejections.
+- Duplicate task submission.
+- Incorrect status updates.
+
+Every page must have:
+
+- Loading state.
+- Success state where relevant.
+- Empty state.
+- Error state.
+- Recovery or retry option where appropriate.
+
+The application must not crash because a backend endpoint is temporarily unavailable.
+
+---
+
+# 20. SECURITY REQUIREMENTS
+
+Implement reasonable safeguards.
+
+- Validate user input.
+- Validate project identifiers.
+- Restrict file operations to permitted workspaces.
+- Protect sensitive operations with approval.
+- Keep secrets out of frontend source code.
+- Never expose environment-variable values.
+- Avoid unrestricted shell execution.
+- Use safe database operations.
+- Record important decisions.
+- Prevent accidental permanent deletion.
+- Keep development mocks separate from production logic.
+
+Never bypass a safety mechanism just to make a demo appear successful.
+
+---
+
+# 21. END-TO-END DEMONSTRATION WORKFLOW
+
+Create a verified demonstration scenario.
+
+Use the following example:
+
+Project name:
+
+Student Attendance Management System
+
+Objective:
+
+"Develop a student attendance management system with student registration, teacher login, attendance marking, present and absent status, database storage and attendance reports."
+
+Demonstration sequence:
+
+1. Open the Overview page.
+2. Create the project.
+3. Verify the project name and generated project ID.
+4. Open the project.
+5. Submit the objective from the Tasks page.
+6. Confirm that the backend accepts the task.
+7. Start the LangGraph workflow.
+8. Show the Planner's execution.
+9. Show relevant Researcher and Architect activity.
+10. Show Developer implementation.
+11. Show Tester validation.
+12. Demonstrate debugging if a genuine failure occurs.
+13. Show Reviewer results.
+14. Show Memory storage.
+15. Display the generated files.
+16. Open the Execution Timeline.
+17. Demonstrate an approval request using a safe, reversible protected action.
+18. Show the final task result.
+
+The final output should contain real generated artifacts.
+
+If the cloud environment cannot execute the local Ollama model, clearly label that environment as unavailable and provide a verified integration test using an isolated test provider.
+
+Do not fabricate a successful Ollama execution.
+
+---
+
+# 22. AUTOMATED TESTING
+
+Run the available tests and add missing tests.
+
+## Backend tests
+
+Test:
+
+- Health check.
+- Project creation.
+- Project retrieval.
+- Project naming.
+- Project persistence.
+- Soft deletion.
+- Restoration.
+- Task creation.
+- Task retrieval.
+- Task listing.
+- Workflow invocation.
+- Agent routing.
+- Agent errors.
+- Timeline event creation.
+- Approval creation.
+- Approval decisions.
+- Memory persistence.
+- Semantic retrieval.
+- File operations.
+- Permission checks.
+
+## Frontend tests
+
+Test:
+
+- Page loading.
+- Navigation.
+- Project creation.
+- Project display.
+- Project deletion and restoration.
+- Task submission.
+- Agent selection.
+- Task status rendering.
+- Timeline rendering.
+- Approval interactions.
+- Memory search.
+- Empty states.
+- Error states.
+- Modal closing.
+- Form validation.
+
+## Integration tests
+
+Verify that:
+
+- Frontend requests reach the backend.
+- Project data persists.
+- Tasks are created and retrieved.
+- The orchestration workflow is invoked.
+- Agent execution events are recorded.
+- Approvals pause and resume the correct workflow.
+- Final results are persisted.
+- Generated files can be opened.
+
+Run the production build.
+
+Run TypeScript checks.
+
+Run pytest.
+
+Run Ruff.
+
+Fix all failures caused by the implementation.
+
+Never modify tests simply to hide a real failure.
+
+---
+
+# 23. ACCEPTANCE CRITERIA
+
+The project is considered complete only when the following requirements are verified.
+
+[ ] Existing project source has been inspected and preserved.
+
+[ ] Intended Python/FastAPI/LangGraph architecture is retained.
+
+[ ] Ollama and Qwen3:4B integration is configured.
+
+[ ] nomic-embed-text integration is configured.
+
+[ ] Eight agents have actual implementations.
+
+[ ] LangGraph coordinates the agent workflow.
+
+[ ] Projects can be created and persisted.
+
+[ ] Project names are separate from project IDs.
+
+[ ] Project files can be listed and opened.
+
+[ ] Deleted projects appear in Trash.
+
+[ ] Projects can be restored.
+
+[ ] Tasks can be submitted.
+
+[ ] Tasks are persisted.
+
+[ ] Task results can be retrieved.
+
+[ ] Autonomous agent selection works.
+
+[ ] Manual agent selection works.
+
+[ ] Agent statuses reflect real execution.
+
+[ ] Execution Timeline uses real events.
+
+[ ] Approvals are connected to actual task execution.
+
+[ ] Memory can store and retrieve knowledge.
+
+[ ] Developer file operations are restricted to permitted workspaces.
+
+[ ] Self-correction has bounded retries.
+
+[ ] All navigation works.
+
+[ ] No dead buttons remain.
+
+[ ] No unsupported APIs are called.
+
+[ ] No unhandled frontend runtime errors remain.
+
+[ ] No critical backend test failures remain.
+
+[ ] Production frontend build succeeds.
+
+[ ] Backend test suite succeeds or any remaining external dependency limitations are explicitly documented.
+
+[ ] The demonstration scenario can be executed and verified.
+
+[ ] No mock execution is represented as real execution.
+
+---
+
+# 24. FINAL IMPLEMENTATION RULES
+
+Follow these rules throughout the work.
+
+1. Do not simply describe what should be done. Implement the required changes.
+2. Do not stop after inspecting the application.
+3. Do not rebuild the project from scratch.
+4. Do not replace the intended technology stack.
+5. Do not remove existing working modules.
+6. Do not delete user data.
+7. Do not use fabricated statistics.
+8. Do not simulate successful agent execution in production mode.
+9. Do not claim tests passed unless they were executed.
+10. Do not leave non-functional buttons.
+11. Do not expose backend implementation details in the normal UI.
+12. Do not commit or push changes automatically.
+13. Preserve environment configuration and existing database files.
+14. Keep changes modular and maintainable.
+15. Fix root causes instead of hiding errors.
+16. Verify the complete workflow, not just individual page rendering.
+17. Clearly identify any requirement that cannot be completed in the current environment.
+
+---
+
+# 25. FINAL REPORT
+
+After implementation, provide a concise but detailed report containing:
+
+### A. Project inspection
+- What source code was found.
+- Existing architecture.
+- Problems identified.
+
+### B. Changes implemented
+- Backend changes.
+- Frontend changes.
+- Agent changes.
+- Workflow changes.
+- Database changes.
+- Security changes.
+
+### C. Testing results
+- Backend tests.
+- Frontend tests.
+- TypeScript checks.
+- Production build.
+- Integration tests.
+
+### D. Feature status
+For every acceptance criterion, mark:
+
+- PASS — implemented and verified.
+- PARTIAL — implemented but not completely verified.
+- BLOCKED — unavailable because of an external dependency.
+- FAIL — not working.
+
+### E. Runtime instructions
+Provide exact commands for starting the backend, starting the frontend, configuring Ollama and verifying model availability in the actual deployment environment.
+
+### F. Remaining limitations
+State every remaining limitation honestly.
+
+### G. Faculty demonstration
+Provide the exact sequence of actions to demonstrate the working application.
+
+---
+
+# FINAL DIRECTIVE
+
+My goal is to present VOIDWALKER as a functioning autonomous multi-agent AI system, not merely as an attractive frontend.
+
+Prioritise real functionality, architecture integrity, reliable execution, persistence, agent coordination, safety and a stable demonstration experience.
+
+Inspect the existing code, make the necessary changes, run the tests, verify the integration and continue fixing problems until the acceptance criteria are satisfied or a genuine external limitation prevents completion.
+
+Start by inspecting the existing workspace and identifying the actual implementation. Then proceed systematically through the required fixes and integrations.
+
+**The final product must embody the idea:**
+
+# VOIDWALKER
+## Think. Plan. Collaborate. Execute. Evolve.
