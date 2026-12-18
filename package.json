@@ -7,7 +7,7 @@
     "frontend"
   ],
   "scripts": {
-    "dev": "npm run build:frontend && node server.js",
+    "dev": "node --input-type=module -e \"import fs from 'node:fs'; import { execSync } from 'node:child_process'; if (!fs.existsSync('frontend/dist/index.html')) execSync('npm run build:frontend', { stdio: 'inherit' });\" && node server.js",
     "build:frontend": "npm run build --workspace=frontend",
     "build": "npm run build:frontend",
     "start": "node server.js",

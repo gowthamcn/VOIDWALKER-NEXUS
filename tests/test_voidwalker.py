@@ -21,7 +21,7 @@ if str(SRC) not in sys.path:
 
 from voidwalker.config import Settings
 from voidwalker.database import MemoryDB
-from voidwalker.errors import NotFoundError, PathTraversalError, ValidationError
+from voidwalker.errors import ConflictError, NotFoundError, PathTraversalError, ValidationError
 from voidwalker.orchestrator import VoidwalkerOrchestrator
 from voidwalker.providers import MockTestEmbeddingProvider, MockTestLLMProvider, OllamaLLMProvider
 
@@ -78,6 +78,18 @@ class VoidwalkerBackendTests(unittest.TestCase):
         with self.assertRaises(PathTraversalError):
             self.orch.workspace.read_file(proj["project_id"], "/etc/passwd")
 
+        self.orch.workspace.write_file(proj["project_id"], "alpha.txt", "one")
+        self.orch.workspace.write_file(proj["project_id"], "beta.txt", "two")
+        with self.assertRaises(ConflictError):
+            self.orch.workspace.rename_file(proj["project_id"], "alpha.txt", "beta.txt")
+        with self.assertRaises(PathTraversalError):
+            self.orch.workspace.rename_file(proj["project_id"], "alpha.txt", "../escape.txt")
+        with self.assertRaises(NotFoundError):
+            self.orch.workspace.rename_file(proj["project_id"], "missing.txt", "gamma.txt")
+        renamed = self.orch.workspace.rename_file(proj["project_id"], "alpha.txt", "nested/alpha_v2.txt")
+        self.assertEqual(renamed["name"], "nested/alpha_v2.txt")
+        self.assertEqual(self.orch.workspace.read_file(proj["project_id"], "nested/alpha_v2.txt"), "one")
+
     def test_manual_agent_selection_validation_and_execution(self) -> None:
         proj = self.orch.create_project("Manual Mode Project")
         with self.assertRaises(ValidationError):
@@ -106,11 +118,26 @@ class VoidwalkerBackendTests(unittest.TestCase):
             simulate_failure=True,
         )
         self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["build_stage"], "Completed")
         self.assertIn("student_attendance.py", task["generated_files"])
         self.assertIn("test_student_attendance.py", task["generated_files"])
+        self.assertTrue(len(task.get("verification_logs") or []) >= 1)
         self.assertIsNotNone(task["diagnosis"])
         content = self.orch.workspace.read_file(proj["project_id"], "student_attendance.py")
         self.assertIn("student_id must not be blank", content)
+
+        clean_proj = self.orch.create_project("Clean Attendance Build")
+        clean_task = self.orch.submit_and_run_task(
+            clean_proj["project_id"],
+            "Build a Student Attendance Management System",
+            execution_mode="autonomous",
+            simulate_failure=False,
+        )
+        self.assertEqual(clean_task["status"], "completed")
+        dbg_sub = next((s for s in clean_task["subtasks"] if s["agent"] == "debugger"), None)
+        self.assertIsNotNone(dbg_sub)
+        self.assertEqual(dbg_sub["status"], "completed")
+        self.assertTrue(any(a["agent"] == "debugger" and a["status"] == "completed" for a in clean_task["agent_activity"]))
 
         # Execute the generated module and verify all 5 core attendance features in SQLite
         mod_path = self.settings.workspace_dir / proj["project_id"] / "student_attendance.py"
@@ -430,6 +457,115 @@ class VoidwalkerBackendTests(unittest.TestCase):
 
         stopped = self.orch.stop_preview(proj["project_id"])
         self.assertEqual(stopped["status"], "stopped")
+
+    def test_architecture_docs_conditional_and_readme_truthfulness(self) -> None:
+        web_proj = self.orch.create_project("Task Hub", "REST API and SQLite task workspace")
+        arch_task = self.orch.submit_and_run_task(
+            web_proj["project_id"],
+            "Design architecture and requirements documentation for a Task Hub with FastAPI and SQLite database",
+            execution_mode="autonomous",
+        )
+        self.assertEqual(arch_task["status"], "completed")
+        self.assertEqual(
+            arch_task["selected_agents"],
+            ["planner", "researcher", "architect", "reviewer", "memory"],
+        )
+        self.assertIn("docs/architecture/ARCHITECTURE.md", arch_task["generated_files"])
+        self.assertIn("docs/architecture/API_DESIGN.md", arch_task["generated_files"])
+        self.assertIn("docs/architecture/DATABASE_DESIGN.md", arch_task["generated_files"])
+        self.assertIn("README.md", arch_task["generated_files"])
+
+        readme_text = self.orch.workspace.read_file(web_proj["project_id"], "README.md")
+        self.assertIn("```mermaid", readme_text)
+        self.assertIn("### Implemented", readme_text)
+        self.assertIn("### Tested", readme_text)
+        self.assertIn("### Planned", readme_text)
+        self.assertIn("not been executed yet", readme_text.lower())
+
+        game_proj = self.orch.create_project("Mini Chess", "Standalone browser game")
+        game_arch = self.orch.submit_and_run_task(
+            game_proj["project_id"],
+            "Design architecture for a standalone Tic-Tac-Toe browser game",
+            execution_mode="autonomous",
+        )
+        self.assertEqual(game_arch["status"], "completed")
+        self.assertIn("docs/architecture/ARCHITECTURE.md", game_arch["generated_files"])
+        self.assertNotIn("docs/architecture/API_DESIGN.md", game_arch["generated_files"])
+        self.assertNotIn("docs/architecture/DATABASE_DESIGN.md", game_arch["generated_files"])
+
+    def test_folders_traversal_guard_and_non_clobbering_updates(self) -> None:
+        proj = self.orch.create_project("Folder Isolation", "Nested directories")
+        folders = self.orch.create_folder(proj["project_id"], "docs/design")
+        self.assertIn("docs", folders)
+        self.assertIn("docs/design", folders)
+
+        with self.assertRaises(PathTraversalError):
+            self.orch.create_folder(proj["project_id"], "../outside")
+
+        self.orch.workspace.write_file(proj["project_id"], "docs/design/spec.md", "v1\n")
+        self.orch.workspace.write_file(proj["project_id"], "keep.txt", "untouched\n")
+        self.orch.workspace.write_file(proj["project_id"], "docs/design/spec.md", "v2\n")
+        self.assertEqual(self.orch.workspace.read_file(proj["project_id"], "keep.txt"), "untouched\n")
+
+    def test_approval_resumption_completes_workflow(self) -> None:
+        proj = self.orch.create_project("Gated Build", "Approval gate resume test")
+        task = self.orch.submit_and_run_task(
+            proj["project_id"],
+            "Build a tiny module with deploy approval gate",
+            execution_mode="autonomous",
+            require_approval=True,
+        )
+        self.assertEqual(task["status"], "awaiting_approval")
+        self.assertIsNotNone(task["approval_id"])
+
+        approval = self.orch.resolve_approval(task["approval_id"], approve=True, note="Looks good")
+        self.assertEqual(approval["status"], "approved")
+        resumed = self.orch.db.get_task(task["task_id"])
+        assert resumed is not None
+        self.assertEqual(resumed["status"], "completed")
+        self.assertIn("docs/architecture/ARCHITECTURE.md", resumed["generated_files"])
+        self.assertIn("README.md", resumed["generated_files"])
+
+    def test_natural_language_architecture_intents_and_domain_detection(self) -> None:
+        from voidwalker.architecture_generator import classify_task_intent
+
+        phrases = [
+            "Create the architecture for this project.",
+            "Design the system architecture.",
+            "Plan the technical architecture.",
+            "Generate the project structure.",
+            "Create the architecture and README.",
+            "Analyse my project and design its architecture.",
+            "Update the existing architecture based on the latest requirements.",
+        ]
+        for phrase in phrases:
+            intent = classify_task_intent(phrase, project_label="Sample Portal", project_description="Sample web portal")
+            self.assertEqual(intent["selected_agents"], ["planner", "researcher", "architect", "reviewer", "memory"])
+
+        fac = self.orch.create_project(
+            "Faculty Attendance Management System",
+            "Portal for faculty attendance marking, rosters, and reports",
+        )
+        fac_task = self.orch.submit_and_run_task(
+            fac["project_id"],
+            "Design the complete system architecture.",
+            execution_mode="autonomous",
+        )
+        self.assertEqual(fac_task["status"], "completed")
+        self.assertIn("docs/architecture/DATABASE_DESIGN.md", fac_task["generated_files"])
+        self.assertIn("docs/architecture/API_DESIGN.md", fac_task["generated_files"])
+        self.assertIn("erDiagram", self.orch.workspace.read_file(fac["project_id"], "docs/architecture/DATABASE_DESIGN.md"))
+
+        fe = self.orch.create_project("Frontend Only App", "Frontend-only portfolio with no backend")
+        fe_task = self.orch.submit_and_run_task(
+            fe["project_id"],
+            "Create the architecture.",
+            execution_mode="autonomous",
+        )
+        self.assertEqual(fe_task["status"], "completed")
+        self.assertIn("docs/architecture/ARCHITECTURE.md", fe_task["generated_files"])
+        self.assertNotIn("docs/architecture/API_DESIGN.md", fe_task["generated_files"])
+        self.assertNotIn("docs/architecture/DATABASE_DESIGN.md", fe_task["generated_files"])
 
 
 if __name__ == "__main__":

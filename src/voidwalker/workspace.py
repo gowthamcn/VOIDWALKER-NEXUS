@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .errors import NotFoundError, PathTraversalError, ValidationError
+from .errors import ConflictError, NotFoundError, PathTraversalError, ValidationError
 
 EXCLUDED_EXPORT_DIRS = {
     "__pycache__",
@@ -117,6 +117,51 @@ class WorkspaceManager:
         proj_root.mkdir(parents=True, exist_ok=True)
         return proj_root
 
+    def resolve_folder_path(self, project_id: str, relative_folder: str) -> Path:
+        if not relative_folder or "\0" in relative_folder or "\\" in relative_folder:
+            raise ValidationError("Folder path must not be empty or contain invalid characters")
+        cleaned = relative_folder.strip().strip("/")
+        if not cleaned or cleaned == ".":
+            raise ValidationError("Folder path must not be empty")
+        rel_path = Path(cleaned)
+        if rel_path.is_absolute() or ".." in rel_path.parts or Path(relative_folder).is_absolute():
+            raise PathTraversalError(f"Unsafe folder path rejected: {relative_folder!r}")
+        proj_root = self._project_root(project_id)
+        candidate = proj_root / rel_path
+        if candidate.is_symlink():
+            raise PathTraversalError(f"Symlink folder access rejected: {relative_folder!r}")
+        resolved = candidate.resolve()
+        if proj_root not in resolved.parents:
+            raise PathTraversalError(f"Folder path traversal blocked for {relative_folder!r}")
+        return resolved
+
+    def ensure_folder(self, project_id: str, relative_folder: str) -> dict[str, Any]:
+        proj_root = self.ensure_project_dir(project_id)
+        target = self.resolve_folder_path(project_id, relative_folder)
+        existed = target.exists() and target.is_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        return {
+            "status": "exists" if existed else "created",
+            "path": target.relative_to(proj_root).as_posix(),
+        }
+
+    def list_folders(self, project_id: str) -> list[str]:
+        proj_root = self._project_root(project_id)
+        if not proj_root.exists():
+            return []
+        folders: list[str] = []
+        for entry in sorted(proj_root.rglob("*")):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            resolved = entry.resolve()
+            if proj_root not in resolved.parents:
+                continue
+            rel_parts = entry.relative_to(proj_root).parts
+            if any(part.lower() in EXCLUDED_EXPORT_DIRS for part in rel_parts):
+                continue
+            folders.append(entry.relative_to(proj_root).as_posix())
+        return folders
+
     def _walk_workspace_files(self, project_id: str, *, export_mode: bool = False) -> list[dict[str, Any]]:
         proj_root = self._project_root(project_id)
         if not proj_root.exists():
@@ -157,26 +202,43 @@ class WorkspaceManager:
     def detect_preview_info(self, project_id: str) -> dict[str, Any]:
         files = self.list_files(project_id)
         file_names = [f["name"] for f in files]
-        has_index = "index.html" in file_names
+        has_node_backend = "backend/server.mjs" in file_names or "server.mjs" in file_names
+        entry_file = "index.html" if "index.html" in file_names else ("frontend/index.html" if "frontend/index.html" in file_names else "index.html")
+        has_index = entry_file in file_names
         static_files = [
             name for name in file_names if Path(name).suffix.lower() in STATIC_PREVIEW_MIME_TYPES
         ]
+        if has_node_backend:
+            return {
+                "supported": True,
+                "project_type": "node_fullstack",
+                "stack_type": "node_fullstack",
+                "entry_file": "backend/server.mjs" if "backend/server.mjs" in file_names else "server.mjs",
+                "has_index_html": has_index,
+                "entry_exists": True,
+                "static_file_count": len(static_files),
+                "detected_files": static_files,
+                "reason": "Full-stack Node.js HTTP + SQLite application detected.",
+                "error": None,
+            }
         if has_index:
             return {
                 "supported": True,
                 "project_type": "static_html",
-                "entry_file": "index.html",
+                "stack_type": "static_html",
+                "entry_file": entry_file,
                 "has_index_html": True,
                 "entry_exists": True,
                 "static_file_count": len(static_files),
                 "detected_files": static_files,
-                "reason": "Static HTML/CSS/JS application detected (index.html entry point found).",
+                "reason": f"Static HTML/CSS/JS application detected ({entry_file} entry point found).",
                 "error": None,
             }
         reason = "Entry file index.html is missing in this project workspace."
         return {
             "supported": False,
             "project_type": "unsupported",
+            "stack_type": "unsupported",
             "entry_file": "index.html",
             "has_index_html": False,
             "entry_exists": False,
@@ -189,8 +251,16 @@ class WorkspaceManager:
     def read_static_preview_file(self, project_id: str, relative_path: str = "") -> tuple[bytes, str]:
         cleaned = (relative_path or "").strip().lstrip("/")
         if not cleaned:
-            cleaned = "index.html"
+            root_index = self.resolve_file_path(project_id, "index.html")
+            if root_index.exists() and root_index.is_file():
+                cleaned = "index.html"
+            else:
+                cleaned = "frontend/index.html"
         target = self.resolve_file_path(project_id, cleaned)
+        if not target.exists() or not target.is_file():
+            fallback = self.resolve_file_path(project_id, f"frontend/{cleaned}")
+            if fallback.exists() and fallback.is_file():
+                target = fallback
         proj_root = self._project_root(project_id)
         rel_parts = target.relative_to(proj_root).parts
         if is_excluded_workspace_path(rel_parts):
@@ -219,6 +289,24 @@ class WorkspaceManager:
             "size": stat.st_size,
             "updated_at": stat.st_mtime,
         }
+
+    def rename_file(self, project_id: str, old_name: str, new_name: str) -> dict[str, Any]:
+        src = self.resolve_file_path(project_id, old_name)
+        dst = self.resolve_file_path(project_id, new_name)
+        if not src.exists() or not src.is_file():
+            raise NotFoundError(f"File not found: {old_name}")
+        proj_root = self._project_root(project_id)
+        src_rel = src.relative_to(proj_root).as_posix()
+        dst_rel = dst.relative_to(proj_root).as_posix()
+        if src_rel == dst_rel:
+            stat = src.stat()
+            return {"old_name": src_rel, "name": dst_rel, "size": stat.st_size, "updated_at": stat.st_mtime}
+        if dst.exists():
+            raise ConflictError(f"Destination file already exists: {dst_rel}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+        stat = dst.stat()
+        return {"old_name": src_rel, "name": dst_rel, "size": stat.st_size, "updated_at": stat.st_mtime}
 
     def delete_file(self, project_id: str, filename: str) -> None:
         target = self.resolve_file_path(project_id, filename)

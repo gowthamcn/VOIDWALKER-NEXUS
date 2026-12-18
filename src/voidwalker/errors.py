@@ -19,3 +19,7 @@ class NotFoundError(VoidwalkerError):
 
 class ProviderUnavailableError(VoidwalkerError):
     """Raised when Ollama or an external AI model provider cannot be reached."""
+
+
+class ConflictError(VoidwalkerError):
+    """Raised when creating or renaming a resource conflicts with an existing target."""

@@ -157,7 +157,7 @@ export function SettingsPage() {
       setConfirmReset(false);
       setProfileDraft(null);
       setConfigDraft(null);
-      setTrashActionNotice('Workspace reset to its clean baseline.');
+      setTrashActionNotice('Workspace reset to the 2 starter working projects.');
       void queryClient.invalidateQueries();
     },
   });
@@ -446,7 +446,7 @@ export function SettingsPage() {
         <div>
           <h2 className="text-sm font-semibold text-slate-100">Reset Workspace Data</h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Restore initial sample workspaces, task history, and saved project notes.
+            Restore the 2 starter working projects, task history, and saved project notes.
           </p>
         </div>
         <div className="shrink-0">

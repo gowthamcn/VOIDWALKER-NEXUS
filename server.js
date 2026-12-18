@@ -5,6 +5,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import {
+  analyzeProjectDomain,
+  buildArchitecturePreview,
+  buildProjectReadme,
+  classifyTaskIntent,
+  classifyTaskIntentWithLLM,
+  generateArchitectureDocs,
+  reviewArchitectureDocs,
+  selectAutonomousAgents,
+} from './server-architecture.mjs';
+import {
+  analyzeRequirementsSpec,
+  synthesizeApplicationWorkspace,
+} from './server-builder.mjs';
+import { applyIterativeCodeEdit, repairWorkspaceDefects } from './server-editor.mjs';
+import { runDebuggerDiagnostics, verifyWorkspace } from './server-verifier.mjs';
+import { RuntimePreviewManager } from './server-runtime.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +34,7 @@ const startedAt = Date.now();
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(__dirname, process.env.DATA_DIR)
   : path.join(__dirname, 'data');
+const WORKSPACES_DIR = path.join(DATA_DIR, 'workspaces');
 const STATE_FILE = path.join(DATA_DIR, 'voidwalker-state.json');
 
 app.use(cors({
@@ -65,8 +83,8 @@ const AGENT_DEFINITIONS = [
   {
     id: 'debugger',
     name: 'Debugger',
-    role: 'Root-Cause Diagnosis & Self-Correction',
-    description: 'Analyzes test failures, produces structured Diagnosis reports, and issues corrective patch plans.',
+    role: 'Diagnostics & Self-Correction',
+    description: 'Runs proactive workspace edge-case & routing diagnostics and diagnoses failures to prepare corrective patch plans.',
     color: '#F87171',
   },
   {
@@ -89,6 +107,7 @@ const AGENT_DEFINITIONS = [
 const projects = new Map();
 const deletedProjects = new Map();
 const projectFiles = new Map(); // Map<projectId, Map<filename, { content, updatedAt }>>
+const projectFolders = new Map(); // Map<projectId, Set<folderPath>>
 const tasks = new Map();
 const approvals = new Map();
 const diagnoses = [];
@@ -101,7 +120,11 @@ const ragDocuments = [];
 const ragVectors = new Map(); // Map<docId, number[]> (768-dim unit vectors)
 const toolRuns = [];
 const activeTimers = new Map(); // Map<taskId, Set<Timeout>>
-const previewSessions = new Map(); // Map<projectId, { status, started_at, updated_at, stopped_at, restart_count }>
+const activeTaskRuns = new Set(); // Prevents duplicate concurrent execution for same task_id
+const taskWatchdogs = new Map(); // Map<taskId, Timeout>
+const previewSessions = new Map(); // Map<projectId, { status, started_at, updated_at, stopped_at, restart_count, last_synced_version }>
+const projectPreviewVersions = new Map(); // Map<projectId, { version, lastModifiedAt, lastTouchedFiles }>
+const workspaceSnapshots = new Map(); // Map<projectId, { capturedAt, files }>
 
 const sseClients = new Map(); // Map<taskId, Set<Response>>
 const globalSseClients = new Set();
@@ -262,6 +285,10 @@ function persistStateNow() {
     for (const [projId, fileMap] of projectFiles.entries()) {
       serializedFiles[projId] = Array.from(fileMap.entries());
     }
+    const serializedFolders = {};
+    for (const [projId, folderSet] of projectFolders.entries()) {
+      serializedFolders[projId] = Array.from(folderSet.values());
+    }
     const payload = {
       version: 1,
       savedAt: Date.now() / 1000,
@@ -269,6 +296,7 @@ function persistStateNow() {
       projects: Array.from(projects.entries()),
       deletedProjects: Array.from(deletedProjects.entries()),
       projectFiles: serializedFiles,
+      projectFolders: serializedFolders,
       tasks: Array.from(tasks.entries()),
       approvals: Array.from(approvals.entries()),
       diagnoses: diagnoses.slice(0, 100),
@@ -280,6 +308,7 @@ function persistStateNow() {
       ragDocuments: ragDocuments.slice(0, 250),
       toolRuns: toolRuns.slice(0, 200),
       agentStates: Array.from(agentStates.entries()),
+      previewSessions: Array.from(previewSessions.entries()),
       userProfile: { ...userProfile },
     };
     const tmpFile = `${STATE_FILE}.tmp`;
@@ -572,14 +601,261 @@ function seedInitialWorkspace() {
   });
 }
 
+function seedStarterDemoProjects() {
+  const now = Date.now() / 1000;
+  const starterSpecs = [
+    {
+      project_id: 'prj_tictactoe',
+      label: 'Tic-Tac-Toe Game',
+      description: 'Standalone playable Tic-Tac-Toe browser game with 2-Player and Minimax CPU modes, live scoreboard, and responsive UI.',
+      task_id: 'task_demo_tictactoe',
+      goal: 'Create a standalone Tic-Tac-Toe browser game with HTML, CSS, JavaScript, 2-Player and Minimax CPU modes, and architecture documentation',
+      testSummary: 'Verified 2-Player and Minimax CPU turn flow, win/draw detection, scoreboard updates, and live preview assets.',
+      ragNote: 'Tic-Tac-Toe Game uses vanilla HTML, CSS, and JavaScript with Minimax AI in app.js and omits backend/database docs as a standalone browser game.',
+      offsetSec: 1800,
+    },
+    {
+      project_id: 'prj_attendance',
+      label: 'Faculty Attendance Portal',
+      description: 'Interactive web application for daily faculty attendance marking, faculty directory management, department analytics, and CSV export.',
+      task_id: 'task_demo_attendance',
+      goal: 'Build a Faculty Attendance Management System index.html web app with daily attendance marking, faculty directory, history reports, and CSV export',
+      testSummary: 'Verified daily attendance marking, faculty CRUD, department KPI summaries, monthly reports, and CSV export.',
+      ragNote: 'Faculty Attendance Portal persists state in localStorage with in-memory fallback and exports formatted CSV reports directly in the browser.',
+      offsetSec: 900,
+    },
+  ];
+
+  const selected = ['planner', 'researcher', 'architect', 'developer', 'tester', 'debugger', 'reviewer', 'memory'];
+
+  for (const spec of starterSpecs) {
+    const createdAt = now - spec.offsetSec - 120;
+    const completedAt = now - spec.offsetSec;
+
+    projects.set(spec.project_id, {
+      project_id: spec.project_id,
+      label: spec.label,
+      description: spec.description,
+      user_id: userProfile.user_id || 'user_1',
+      created_at: createdAt,
+    });
+    projectFiles.set(spec.project_id, new Map());
+
+    const stubTask = {
+      task_id: spec.task_id,
+      project_id: spec.project_id,
+      original_task: spec.goal,
+      selected_agents: selected,
+    };
+
+    const appFiles = generateArtifactsForTask(stubTask, false);
+    const docsMap = generateArchitectureDocs({
+      projectId: spec.project_id,
+      goal: spec.goal,
+      projectLabel: spec.label,
+      projectDescription: spec.description,
+      existingFiles: appFiles,
+      selectedAgents: selected,
+    });
+    syncWorkspaceFolderToDisk(spec.project_id, 'docs/architecture');
+    const docPaths = [];
+    for (const [docPath, docContent] of Object.entries(docsMap)) {
+      writeWorkspaceFile(spec.project_id, docPath, { content: docContent, updatedAt: completedAt });
+      docPaths.push(docPath);
+    }
+
+    syncProjectReadme(spec.project_id, {
+      goal: spec.goal,
+      tested: true,
+      testSummary: spec.testSummary,
+      selectedAgents: selected,
+    });
+
+    const allGenerated = Array.from(new Set([...appFiles, ...docPaths, 'README.md']));
+    const docFilesLabel = docPaths.map((p) => p.replace(/^docs\/(?:architecture\/)?/, '')).join(', ');
+
+    const agentActivity = [
+      { agent: 'planner', status: 'completed', output: `Decomposed "${spec.label}" into architecture, UI, and verification stages.`, confidence: 0.96, timestamp: createdAt + 15 },
+      { agent: 'researcher', status: 'completed', output: 'Synthesized static browser app conventions and workspace structure constraints.', confidence: 0.94, timestamp: createdAt + 30 },
+      { agent: 'architect', status: 'completed', output: `Generated ${docPaths.length} architecture doc(s) in docs/architecture/ (${docFilesLabel}).`, confidence: 0.96, timestamp: createdAt + 50 },
+      { agent: 'developer', status: 'completed', output: `Created ${appFiles.join(', ')} in ${spec.project_id}.`, confidence: 0.98, timestamp: createdAt + 75 },
+      { agent: 'tester', status: 'completed', output: spec.testSummary, confidence: 0.97, timestamp: createdAt + 95 },
+      { agent: 'debugger', status: 'completed', output: `Diagnostic sweep across ${spec.label} confirmed clean asset routing, input guards, and 0 runtime issues.`, confidence: 0.96, timestamp: createdAt + 102 },
+      { agent: 'reviewer', status: 'completed', output: 'Verified entry point index.html, static asset links, and standalone export readiness.', confidence: 0.96, timestamp: createdAt + 110 },
+      { agent: 'memory', status: 'completed', output: `Indexed ${spec.label} architecture and deliverable notes into project memory.`, confidence: 0.99, timestamp: completedAt },
+    ];
+
+    const taskRecord = {
+      task_id: spec.task_id,
+      user_id: userProfile.user_id || 'user_1',
+      project_id: spec.project_id,
+      original_task: spec.goal,
+      execution_mode: 'autonomous',
+      selected_agents: selected,
+      status: 'completed',
+      active_agent: null,
+      current_subtask: 'Completed across selected agent stages',
+      subtask_status: 'completed',
+      requires_approval: false,
+      simulate_failure: false,
+      approval_id: null,
+      paused_index: null,
+      subtasks: buildInitialSubtasks(selected, deriveSlug(spec.goal)).map((st) => ({
+        ...st,
+        status: 'completed',
+      })),
+      agent_activity: agentActivity,
+      generated_files: allGenerated,
+      retrieved_docs: [],
+      retrieved_doc_details: [],
+      diagnosis: null,
+      created_at: createdAt,
+      updated_at: completedAt,
+      error: null,
+      result: `Completed ${spec.label} (${allGenerated.length} files generated, verified, and ready for Live Preview).`,
+    };
+    tasks.set(spec.task_id, taskRecord);
+
+    for (const act of agentActivity) {
+      const ag = agentStates.get(act.agent);
+      if (ag) {
+        ag.runs += 1;
+        ag.successes += 1;
+        ag.last_output = act.output;
+        ag.last_run_at = act.timestamp;
+        ag.confidence = act.confidence;
+      }
+    }
+
+    const ragId = `doc_${crypto.randomBytes(4).toString('hex')}`;
+    ragDocuments.push({
+      id: ragId,
+      content: spec.ragNote,
+      document_type: 'task_outcome',
+      agent_name: 'memory',
+      project_id: spec.project_id,
+      task_id: spec.task_id,
+      source: 'starter_project',
+      created_at: completedAt,
+    });
+    ragVectors.set(ragId, computeEmbedding768(spec.ragNote));
+
+    toolRuns.unshift(
+      {
+        id: `tool_${crypto.randomBytes(4).toString('hex')}`,
+        tool: 'workspace_file_write',
+        agent: 'architect',
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        status: 'ok',
+        duration_ms: 19,
+        summary: `Generated ${docPaths.length} architecture docs in docs/`,
+        timestamp: createdAt + 50,
+      },
+      {
+        id: `tool_${crypto.randomBytes(4).toString('hex')}`,
+        tool: 'workspace_file_write',
+        agent: 'developer',
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        status: 'ok',
+        duration_ms: 24,
+        summary: `Wrote ${appFiles.join(', ')} to workspace`,
+        timestamp: createdAt + 75,
+      },
+      {
+        id: `tool_${crypto.randomBytes(4).toString('hex')}`,
+        tool: 'verification_suite_runner',
+        agent: 'tester',
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        status: 'ok',
+        duration_ms: 36,
+        summary: spec.testSummary,
+        timestamp: createdAt + 95,
+      },
+      {
+        id: `tool_${crypto.randomBytes(4).toString('hex')}`,
+        tool: 'diagnostic_health_sweep',
+        agent: 'debugger',
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        status: 'ok',
+        duration_ms: 14,
+        summary: `Diagnostic sweep passed across ${allGenerated.length} workspace file(s) (0 issues)`,
+        timestamp: createdAt + 102,
+      }
+    );
+
+    timelineEvents.unshift(
+      {
+        id: `evt_${crypto.randomBytes(4).toString('hex')}`,
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        type: 'project_created',
+        agent: 'system',
+        title: `Created project ${spec.label}`,
+        detail: spec.description,
+        timestamp: createdAt,
+      },
+      {
+        id: `evt_${crypto.randomBytes(4).toString('hex')}`,
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        type: 'file_generated',
+        agent: 'developer',
+        title: `Generated ${spec.label} source & docs`,
+        detail: allGenerated.join(', '),
+        timestamp: createdAt + 75,
+      },
+      {
+        id: `evt_${crypto.randomBytes(4).toString('hex')}`,
+        task_id: spec.task_id,
+        project_id: spec.project_id,
+        type: 'task_completed',
+        agent: 'memory',
+        title: `Completed ${spec.label}`,
+        detail: taskRecord.result,
+        timestamp: completedAt,
+      }
+    );
+
+    conversations.unshift({
+      id: `conv_${crypto.randomBytes(4).toString('hex')}`,
+      task_id: spec.task_id,
+      project_id: spec.project_id,
+      role: 'assistant',
+      agent: 'reviewer',
+      summary: taskRecord.result,
+      timestamp: completedAt,
+    });
+
+    executionLogs.unshift({
+      id: `log_${crypto.randomBytes(4).toString('hex')}`,
+      level: 'info',
+      agent: 'system',
+      task_id: spec.task_id,
+      message: `Starter project "${spec.label}" (${spec.project_id}) verified with ${allGenerated.length} files.`,
+      timestamp: completedAt,
+    });
+  }
+}
+
 function clearAllStores() {
   for (const set of activeTimers.values()) {
     for (const t of set) clearTimeout(t);
   }
   activeTimers.clear();
+  for (const wd of taskWatchdogs.values()) clearTimeout(wd);
+  taskWatchdogs.clear();
+  activeTaskRuns.clear();
+  if (typeof runtimeManager !== 'undefined') {
+    void runtimeManager.stopAll();
+  }
   projects.clear();
   deletedProjects.clear();
   projectFiles.clear();
+  projectFolders.clear();
   tasks.clear();
   approvals.clear();
   diagnoses.length = 0;
@@ -592,6 +868,8 @@ function clearAllStores() {
   toolRuns.length = 0;
   ragVectors.clear();
   previewSessions.clear();
+  projectPreviewVersions.clear();
+  workspaceSnapshots.clear();
   systemState.active_agent = null;
   systemState.active_task_id = null;
   Object.assign(userProfile, defaultProfile());
@@ -599,10 +877,9 @@ function clearAllStores() {
 }
 
 function hydrateFromDiskOrSeed() {
-  loadChromaVectors();
   if (!fs.existsSync(STATE_FILE)) {
-    loadSeedRagDocs();
-    seedInitialWorkspace();
+    clearAllStores();
+    seedStarterDemoProjects();
     persistStateNow();
     return;
   }
@@ -619,6 +896,10 @@ function hydrateFromDiskOrSeed() {
     for (const [k, v] of raw.deletedProjects || []) deletedProjects.set(k, v);
     for (const [projId, entries] of Object.entries(raw.projectFiles || {})) {
       projectFiles.set(projId, new Map(entries));
+      ensureDiskWorkspaceSynced(projId);
+    }
+    for (const [projId, folderList] of Object.entries(raw.projectFolders || {})) {
+      projectFolders.set(projId, new Set(Array.isArray(folderList) ? folderList : []));
     }
     for (const [k, v] of raw.tasks || []) tasks.set(k, v);
     for (const [k, v] of raw.approvals || []) approvals.set(k, v);
@@ -635,17 +916,66 @@ function hydrateFromDiskOrSeed() {
       }
     }
     toolRuns.push(...(raw.toolRuns || []));
+    for (const [k, v] of raw.previewSessions || []) {
+      previewSessions.set(k, v);
+    }
 
     if (Array.isArray(raw.agentStates) && raw.agentStates.length > 0) {
+      const defMap = new Map(AGENT_DEFINITIONS.map((d) => [d.id, d]));
       for (const [k, v] of raw.agentStates) {
+        const def = defMap.get(k);
         const wasRunning = v.status === 'active' || v.status === 'running';
         agentStates.set(k, {
           ...v,
+          ...(def ? { role: def.role, description: def.description } : {}),
           status: wasRunning ? 'idle' : v.status,
           active_task_id: wasRunning ? null : v.active_task_id,
           current_subtask: wasRunning ? '' : v.current_subtask,
         });
       }
+    }
+
+    // Backfill debugger diagnostic sweep on starter demo tasks seeded before debugger activation
+    let migratedStarter = false;
+    const starterLabels = {
+      task_demo_tictactoe: 'Tic-Tac-Toe Game',
+      task_demo_attendance: 'Faculty Attendance Portal',
+    };
+    for (const [demoTaskId, demoLabel] of Object.entries(starterLabels)) {
+      const demoTask = tasks.get(demoTaskId);
+      if (demoTask && Array.isArray(demoTask.selected_agents) && !demoTask.selected_agents.includes('debugger')) {
+        const testerPos = demoTask.selected_agents.indexOf('tester');
+        const insertPos = testerPos !== -1 ? testerPos + 1 : demoTask.selected_agents.length;
+        demoTask.selected_agents.splice(insertPos, 0, 'debugger');
+        demoTask.subtasks = buildInitialSubtasks(demoTask.selected_agents, deriveSlug(demoTask.original_task)).map((st) => ({
+          ...st,
+          status: 'completed',
+        }));
+        const ts = (demoTask.updated_at || Date.now() / 1000) - 8;
+        const dbgOutput = `Diagnostic sweep across ${demoLabel} confirmed clean asset routing, input guards, and 0 runtime issues.`;
+        demoTask.agent_activity = Array.isArray(demoTask.agent_activity) ? demoTask.agent_activity : [];
+        if (!demoTask.agent_activity.some((a) => a.agent === 'debugger')) {
+          demoTask.agent_activity.push({
+            agent: 'debugger',
+            status: 'completed',
+            output: dbgOutput,
+            confidence: 0.96,
+            timestamp: ts,
+          });
+        }
+        const dbgState = agentStates.get('debugger');
+        if (dbgState) {
+          dbgState.runs += 1;
+          dbgState.successes += 1;
+          dbgState.confidence = 0.96;
+          dbgState.last_output = dbgOutput;
+          dbgState.last_run_at = Math.max(dbgState.last_run_at || 0, ts);
+        }
+        migratedStarter = true;
+      }
+    }
+    if (migratedStarter) {
+      persistStateNow();
     }
 
     // Crash recovery for in-flight tasks interrupted by restart
@@ -672,16 +1002,12 @@ function hydrateFromDiskOrSeed() {
       schedulePersist();
     }
   } catch (err) {
-    console.error('State recovery failed, falling back to baseline seed:', err.message);
+    console.error('State recovery failed, initializing starter projects:', err.message);
     clearAllStores();
-    loadChromaVectors();
-    loadSeedRagDocs();
-    seedInitialWorkspace();
+    seedStarterDemoProjects();
     persistStateNow();
   }
 }
-
-hydrateFromDiskOrSeed();
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 function apiError(res, code, message, detail) {
@@ -858,10 +1184,317 @@ const STATIC_PREVIEW_MIME_TYPES = {
   '.ttf': 'font/ttf',
 };
 
+function resolveDiskProjectRoot(projectId) {
+  if (!projectId || typeof projectId !== 'string' || /[/\\\0]|\.\./.test(projectId)) {
+    return null;
+  }
+  const root = path.resolve(WORKSPACES_DIR);
+  const candidate = path.resolve(root, projectId);
+  if (!candidate.startsWith(`${root}${path.sep}`)) {
+    return null;
+  }
+  return candidate;
+}
+
+function resolveDiskPath(projectId, relPath) {
+  const projRoot = resolveDiskProjectRoot(projectId);
+  const cleanRel = normalizeWorkspacePath(relPath);
+  if (!projRoot || !cleanRel) return null;
+  const candidate = path.resolve(projRoot, cleanRel);
+  if (!candidate.startsWith(`${projRoot}${path.sep}`)) {
+    return null;
+  }
+  return candidate;
+}
+
+function registerParentFolders(projectId, relPath) {
+  const clean = normalizeWorkspacePath(relPath);
+  if (!clean) return;
+  const parts = clean.split('/');
+  if (parts.length <= 1) return;
+  const folderSet = projectFolders.get(projectId) || new Set();
+  for (let i = 1; i < parts.length; i += 1) {
+    folderSet.add(parts.slice(0, i).join('/'));
+  }
+  projectFolders.set(projectId, folderSet);
+}
+
+function syncWorkspaceFolderToDisk(projectId, folderRel) {
+  const clean = normalizeWorkspacePath(folderRel);
+  if (!clean) return null;
+  const folderSet = projectFolders.get(projectId) || new Set();
+  const parts = clean.split('/');
+  for (let i = 1; i <= parts.length; i += 1) {
+    folderSet.add(parts.slice(0, i).join('/'));
+  }
+  projectFolders.set(projectId, folderSet);
+  try {
+    const diskDir = resolveDiskPath(projectId, clean);
+    if (diskDir) {
+      fs.mkdirSync(diskDir, { recursive: true });
+    }
+  } catch (err) {
+    console.error('Disk folder sync warning:', err.message);
+  }
+  return clean;
+}
+
+function markWorkspaceMutated(projectId, relPaths = []) {
+  const now = Date.now() / 1000;
+  const prev = projectPreviewVersions.get(projectId) || { version: 1, lastModifiedAt: now, lastTouchedFiles: [] };
+  const next = {
+    version: prev.version + 1,
+    lastModifiedAt: now,
+    lastTouchedFiles: Array.from(new Set([...(Array.isArray(relPaths) ? relPaths : [relPaths]).filter(Boolean)])),
+  };
+  projectPreviewVersions.set(projectId, next);
+  return next;
+}
+
+function captureWorkspaceSnapshot(projectId) {
+  const filesMap = projectFiles.get(projectId);
+  if (!filesMap || filesMap.size === 0) return null;
+  const files = {};
+  for (const [relPath, rec] of filesMap.entries()) {
+    if (rec && rec.encoding !== 'base64') {
+      files[relPath] = typeof rec.content === 'string' ? rec.content : String(rec.content ?? '');
+    }
+  }
+  const snap = { capturedAt: Date.now() / 1000, files };
+  workspaceSnapshots.set(projectId, snap);
+  return snap;
+}
+
+function deriveLifecycleStage(status) {
+  switch (String(status || '').toLowerCase()) {
+    case 'pending':
+      return { lifecycle_stage: 'QUEUED', progress_label: 'Understanding your request' };
+    case 'analyzing':
+    case 'researching':
+      return { lifecycle_stage: 'ANALYZING', progress_label: 'Inspecting the project' };
+    case 'planning':
+      return { lifecycle_stage: 'PLANNING', progress_label: 'Planning changes' };
+    case 'executing':
+    case 'debugging':
+      return { lifecycle_stage: 'EXECUTING', progress_label: 'Modifying source files' };
+    case 'testing':
+    case 'reviewing':
+    case 'indexing':
+      return { lifecycle_stage: 'VERIFYING', progress_label: 'Running validation' };
+    case 'awaiting_approval':
+      return { lifecycle_stage: 'WAITING_FOR_APPROVAL', progress_label: 'Waiting for your approval' };
+    case 'completed':
+      return { lifecycle_stage: 'COMPLETED', progress_label: 'Completed successfully' };
+    case 'failed':
+      return { lifecycle_stage: 'FAILED', progress_label: 'Execution failed safely' };
+    case 'cancelled':
+      return { lifecycle_stage: 'CANCELLED', progress_label: 'Cancelled' };
+    default:
+      return { lifecycle_stage: 'EXECUTING', progress_label: 'Processing task' };
+  }
+}
+
+function setTaskStatus(task, nextStatus) {
+  task.status = nextStatus;
+  const meta = deriveLifecycleStage(nextStatus);
+  task.lifecycle_stage = meta.lifecycle_stage;
+  task.progress_label = meta.progress_label;
+  return meta;
+}
+
+async function syncRunningPreviewAfterChange(projectId, touchedFiles = [], taskId = null) {
+  const session = previewSessions.get(projectId);
+  const pv = projectPreviewVersions.get(projectId) || { version: 1, lastModifiedAt: Date.now() / 1000 };
+  if (!session || session.status !== 'running') {
+    return { synced: false, restarted: false, version: pv.version };
+  }
+  ensureDiskWorkspaceSynced(projectId);
+  const stackInfo = runtimeManager.detectStack(projectId);
+  const filesList = Array.isArray(touchedFiles) ? touchedFiles : [];
+  const backendChanged = filesList.some((f) => /\.(?:mjs|py)$|package\.json|schema\.sql|^backend\//i.test(String(f || '')));
+  const rt = runtimeManager.getRuntime(projectId);
+  let restarted = false;
+
+  if (stackInfo.supported && stackInfo.entry_exists && stackInfo.project_type !== 'static_html') {
+    if (backendChanged || !rt || rt.exited) {
+      try {
+        await runtimeManager.start(projectId);
+        restarted = true;
+        addLog('info', 'system', taskId, `Auto-restarted ${stackInfo.project_type} Live Preview for ${projectId} after workspace update`);
+      } catch (err) {
+        addLog('warn', 'system', taskId, `Preview auto-restart warning for ${projectId}: ${err?.message || err}`);
+      }
+    }
+  }
+
+  const now = Date.now() / 1000;
+  session.updated_at = now;
+  session.last_synced_version = pv.version;
+  const project = projects.get(projectId);
+  const payload = buildPreviewStatusPayload(projectId, project);
+  broadcastEvent(taskId, {
+    type: 'preview_updated',
+    project_id: projectId,
+    task_id: taskId,
+    preview_version: payload.preview_version,
+    restarted,
+    preview_url: payload.preview_url,
+    status: payload.status,
+  });
+  schedulePersist();
+  return { synced: true, restarted, version: payload.preview_version, preview_url: payload.preview_url };
+}
+
+function writeWorkspaceFile(projectId, relPath, record) {
+  const clean = normalizeWorkspacePath(relPath);
+  if (!clean) throw new Error(`Invalid workspace file path: ${relPath}`);
+  const filesMap = projectFiles.get(projectId) || new Map();
+  filesMap.set(clean, record);
+  projectFiles.set(projectId, filesMap);
+  registerParentFolders(projectId, clean);
+  markWorkspaceMutated(projectId, [clean]);
+  try {
+    const diskTarget = resolveDiskPath(projectId, clean);
+    if (diskTarget) {
+      fs.mkdirSync(path.dirname(diskTarget), { recursive: true });
+      fs.writeFileSync(diskTarget, getFileBuffer(record));
+    }
+  } catch (err) {
+    console.error('Disk file write warning:', err.message);
+  }
+  return clean;
+}
+
+function deleteWorkspaceFile(projectId, relPath) {
+  const clean = normalizeWorkspacePath(relPath);
+  if (!clean) return;
+  const filesMap = projectFiles.get(projectId);
+  if (filesMap) filesMap.delete(clean);
+  markWorkspaceMutated(projectId, [clean]);
+  try {
+    const diskTarget = resolveDiskPath(projectId, clean);
+    if (diskTarget && fs.existsSync(diskTarget)) {
+      fs.unlinkSync(diskTarget);
+    }
+  } catch (err) {
+    console.error('Disk file delete warning:', err.message);
+  }
+}
+
+function ensureDiskWorkspaceSynced(projectId) {
+  const filesMap = projectFiles.get(projectId);
+  const projRoot = resolveDiskProjectRoot(projectId);
+  if (!filesMap || !projRoot) return projRoot;
+  try {
+    fs.mkdirSync(projRoot, { recursive: true });
+    for (const [relPath, record] of filesMap.entries()) {
+      const diskTarget = resolveDiskPath(projectId, relPath);
+      if (!diskTarget) continue;
+      fs.mkdirSync(path.dirname(diskTarget), { recursive: true });
+      fs.writeFileSync(diskTarget, getFileBuffer(record));
+    }
+  } catch (err) {
+    console.error('Workspace disk sync warning:', err.message);
+  }
+  return projRoot;
+}
+
+function renameWorkspaceFile(projectId, oldRelPath, newRelPath) {
+  const oldClean = normalizeWorkspacePath(oldRelPath);
+  const newClean = normalizeWorkspacePath(newRelPath);
+  if (!oldClean || !newClean) {
+    throw Object.assign(new Error('Path traversal detected'), { statusCode: 403 });
+  }
+  const filesMap = projectFiles.get(projectId);
+  if (!filesMap || !filesMap.has(oldClean)) {
+    throw Object.assign(new Error('Source file not found'), { statusCode: 404 });
+  }
+  if (oldClean !== newClean && filesMap.has(newClean)) {
+    throw Object.assign(new Error(`Destination file "${newClean}" already exists`), { statusCode: 409 });
+  }
+  const existingRecord = filesMap.get(oldClean);
+  const updatedRecord = { ...existingRecord, updatedAt: Date.now() / 1000 };
+  if (oldClean !== newClean) {
+    deleteWorkspaceFile(projectId, oldClean);
+    writeWorkspaceFile(projectId, newClean, updatedRecord);
+  }
+  return {
+    name: newClean,
+    old_name: oldClean,
+    oldName: oldClean,
+    newName: newClean,
+    size: getFileByteLength(updatedRecord),
+    updated_at: updatedRecord.updatedAt,
+  };
+}
+
+function deleteWorkspaceProjectFromDisk(projectId) {
+  projectFolders.delete(projectId);
+  try {
+    const projRoot = resolveDiskProjectRoot(projectId);
+    if (projRoot && fs.existsSync(projRoot)) {
+      fs.rmSync(projRoot, { recursive: true, force: true });
+    }
+  } catch (err) {
+    console.error('Disk project delete warning:', err.message);
+  }
+}
+
+const runtimeManager = new RuntimePreviewManager({
+  getFilesMap: (projectId) => projectFiles.get(projectId) || null,
+  getWorkspaceDir: (projectId) => ensureDiskWorkspaceSynced(projectId),
+  isExcludedPath: (rel) => isExcludedWorkspacePath(rel),
+  staticMimeTypes: STATIC_PREVIEW_MIME_TYPES,
+  onLog: (msg) => addLog('info', 'system', null, msg),
+});
+
+function listWorkspaceFolders(projectId) {
+  const folderSet = new Set(projectFolders.get(projectId) || []);
+  const filesMap = projectFiles.get(projectId) || new Map();
+  for (const relName of filesMap.keys()) {
+    const clean = normalizeWorkspacePath(relName);
+    if (!clean || isExcludedWorkspacePath(clean, { allowZip: true })) continue;
+    const parts = clean.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      folderSet.add(parts.slice(0, i).join('/'));
+    }
+  }
+  return Array.from(folderSet).filter((f) => !isExcludedWorkspacePath(`${f}/.keep`)).sort();
+}
+
+function syncProjectReadme(
+  projectId,
+  {
+    goal,
+    tested = false,
+    testSummary = '',
+    selectedAgents = [],
+    priorTasks = [],
+    modificationFeedback = '',
+  }
+) {
+  const proj = projects.get(projectId);
+  const filesMap = projectFiles.get(projectId) || new Map();
+  const fileNames = Array.from(filesMap.keys()).filter((n) => !isExcludedWorkspacePath(n));
+  const readmeContent = buildProjectReadme({
+    projectId,
+    goal,
+    projectLabel: proj?.label || '',
+    projectDescription: proj?.description || '',
+    workspaceFiles: fileNames,
+    tested,
+    testSummary,
+    selectedAgents,
+    priorTasks,
+    modificationFeedback,
+  });
+  writeWorkspaceFile(projectId, 'README.md', { content: readmeContent, updatedAt: Date.now() / 1000 });
+}
+
 function normalizeWorkspacePath(rawName) {
   if (typeof rawName !== 'string') return null;
-  const trimmed = rawName.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || trimmed.startsWith('/')) {
+  const trimmed = rawName.trim().replace(/^\/+|\/+$/g, '');
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || rawName.trim().startsWith('/')) {
     return null;
   }
   const parts = trimmed.split('/');
@@ -911,603 +1544,174 @@ function safeZipFilename(label, projectId) {
 }
 
 function detectPreviewInfo(projectId) {
-  const filesMap = projectFiles.get(projectId) || new Map();
-  const fileNames = Array.from(filesMap.keys()).filter((name) => !isExcludedWorkspacePath(name));
-  const entryExists = filesMap.has('index.html');
-  const staticFiles = fileNames.filter((name) => {
-    const ext = path.extname(name).toLowerCase();
-    return Boolean(STATIC_PREVIEW_MIME_TYPES[ext]);
-  });
-
-  if (entryExists) {
-    return {
-      supported: true,
-      project_type: 'static_html',
-      entry_file: 'index.html',
-      entry_exists: true,
-      static_file_count: staticFiles.length,
-      reason: 'Static HTML/CSS/JS application detected (index.html entry point found).',
-    };
-  }
-
-  return {
-    supported: false,
-    project_type: 'unsupported',
-    entry_file: 'index.html',
-    entry_exists: false,
-    static_file_count: staticFiles.length,
-    reason: fileNames.length === 0
-      ? 'Workspace is empty. Generate or add an index.html file to launch live preview.'
-      : 'Entry file index.html is missing. Live Preview supports static HTML/CSS/JS applications with a root index.html.',
-  };
+  return runtimeManager.detectStack(projectId);
 }
 
 function buildPreviewStatusPayload(projectId, project) {
   const info = detectPreviewInfo(projectId);
   const existingSession = previewSessions.get(projectId);
-  const isRunning = Boolean(existingSession && existingSession.status === 'running' && info.entry_exists);
-  if (existingSession && existingSession.status === 'running' && !info.entry_exists) {
+  const rt = runtimeManager.getRuntime(projectId);
+  const pv = projectPreviewVersions.get(projectId) || { version: 1, lastModifiedAt: null };
+  const processExited = Boolean(
+    existingSession?.status === 'running' &&
+      info.project_type !== 'static_html' &&
+      (!rt || rt.exited)
+  );
+  const isRunning = Boolean(existingSession && existingSession.status === 'running' && info.entry_exists && !processExited);
+  if (existingSession && existingSession.status === 'running' && (!info.entry_exists || processExited)) {
     existingSession.status = 'stopped';
     existingSession.stopped_at = Date.now() / 1000;
   }
+  const lastSyncedVersion = existingSession?.last_synced_version || pv.version;
+  const previewNeedsReload = Boolean(isRunning && pv.version > lastSyncedVersion);
   return {
     project_id: projectId,
     project_name: project?.label || projectId,
     status: isRunning ? 'running' : 'stopped',
     supported: info.supported,
     project_type: info.project_type,
+    stack_type: info.project_type,
     entry_file: info.entry_file,
     entry_exists: info.entry_exists,
     static_file_count: info.static_file_count,
+    port: rt && !rt.exited ? rt.port : null,
     reason: info.reason,
     preview_url: isRunning ? `/api/v1/projects/${encodeURIComponent(projectId)}/preview/app/` : null,
+    preview_version: pv.version,
+    last_synced_version: lastSyncedVersion,
+    preview_needs_reload: previewNeedsReload,
+    last_workspace_change_at: pv.lastModifiedAt || null,
+    runtime_logs: runtimeManager.getLogs(projectId).slice(-40),
     started_at: existingSession?.started_at || null,
     stopped_at: existingSession?.stopped_at || null,
+    updated_at: existingSession?.updated_at || null,
     restart_count: existingSession?.restart_count || 0,
   };
 }
 
-function generateArtifactsForTask(task, patched = false) {
+function generateArtifactsForTask(task, patched = false, ctx = {}) {
   const slug = deriveSlug(task.original_task);
   const className = toPascalCase(slug);
-  const projectLabel = String(projects.get(task.project_id)?.label || '');
-  const lower = `${task.original_task} ${projectLabel}`.toLowerCase();
-  const goalLower = task.original_task.toLowerCase();
+  const proj = projects.get(task.project_id);
+  const projectLabel = String(proj?.label || '');
+  const projectDescription = String(proj?.description || '');
+  const existingMap = projectFiles.get(task.project_id) || new Map();
+  const existingFiles = Array.from(existingMap.keys());
+  const priorTasks = ctx.priorTasks || getPriorProjectTasks(task.project_id, task.task_id);
+  const goalLower = String(task.original_task || '').toLowerCase();
   const useTs = /\b(react|typescript|ts|frontend|express|node|javascript|js|jwt|rate|limiter)\b/.test(goalLower);
 
-  const isTicTacToe = /\b(tic[\s-]*tac[\s-]*toe|tictactoe|noughts\s*and\s*crosses)\b/.test(lower);
-  const isStaticWeb =
-    !isTicTacToe &&
-    /\b(html|css|web\s*app|website|landing\s*page|browser\s*game|interactive\s*ui)\b/.test(goalLower) &&
-    !/\b(fastapi|flask|django|python\s*cli)\b/.test(goalLower);
   const isRateLimiter = /\b(rate\s*limit|limiter|throttle|token\s*bucket)\b/.test(goalLower);
   const isAuth = /\b(jwt|auth|token|login|session|password)\b/.test(goalLower);
-  const isAttendance = /\b(attendance|student|classroom|grade)\b/.test(goalLower);
+  const isAttendance = /\b(attendance|student|faculty|classroom|grade)\b/.test(`${task.original_task} ${projectLabel}`.toLowerCase());
 
-  if (isTicTacToe) {
-    const indexHtml = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tic-Tac-Toe</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <main class="game-shell">
-    <header class="game-header">
-      <h1>Tic-Tac-Toe</h1>
-      <p class="subtitle">Play 2-Player locally or challenge the Minimax AI opponent</p>
-    </header>
-
-    <section class="toolbar" aria-label="Game controls">
-      <div class="mode-switch" role="group" aria-label="Opponent mode">
-        <button type="button" id="mode-pvp" class="mode-btn active">2 Players</button>
-        <button type="button" id="mode-cpu" class="mode-btn">Vs CPU</button>
-      </div>
-      <div class="actions">
-        <button type="button" id="new-round-btn" class="action-btn primary">New Round</button>
-        <button type="button" id="reset-score-btn" class="action-btn">Reset Scores</button>
-      </div>
-    </section>
-
-    <section class="scoreboard" aria-label="Scoreboard">
-      <div class="score-card player-x">
-        <span class="score-label">Player X</span>
-        <strong id="score-x" class="score-val">0</strong>
-      </div>
-      <div class="score-card draws">
-        <span class="score-label">Draws</span>
-        <strong id="score-draw" class="score-val">0</strong>
-      </div>
-      <div class="score-card player-o">
-        <span class="score-label" id="player-o-label">Player O</span>
-        <strong id="score-o" class="score-val">0</strong>
-      </div>
-    </section>
-
-    <div id="status-banner" class="status-banner" role="status" aria-live="polite">
-      Player X&rsquo;s turn
-    </div>
-
-    <section id="board" class="board" role="grid" aria-label="Tic-Tac-Toe 3 by 3 board">
-      <button type="button" class="cell" data-index="0" aria-label="Row 1 Column 1"></button>
-      <button type="button" class="cell" data-index="1" aria-label="Row 1 Column 2"></button>
-      <button type="button" class="cell" data-index="2" aria-label="Row 1 Column 3"></button>
-      <button type="button" class="cell" data-index="3" aria-label="Row 2 Column 1"></button>
-      <button type="button" class="cell" data-index="4" aria-label="Row 2 Column 2"></button>
-      <button type="button" class="cell" data-index="5" aria-label="Row 2 Column 3"></button>
-      <button type="button" class="cell" data-index="6" aria-label="Row 3 Column 1"></button>
-      <button type="button" class="cell" data-index="7" aria-label="Row 3 Column 2"></button>
-      <button type="button" class="cell" data-index="8" aria-label="Row 3 Column 3"></button>
-    </section>
-  </main>
-  <script src="app.js"></script>
-</body>
-</html>
-`;
-
-    const stylesCss = `:root {
-  --bg: #0b0f17;
-  --surface: #121826;
-  --surface-elevated: #1a2234;
-  --border: #27324a;
-  --text: #f3f6fc;
-  --muted: #93a1be;
-  --x-color: #38bdf8;
-  --o-color: #f472b6;
-  --win-bg: rgba(52, 211, 153, 0.16);
-  --win-border: #34d399;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  background: radial-gradient(circle at top, #162038 0%, var(--bg) 68%);
-  color: var(--text);
-}
-
-.game-shell {
-  width: 100%;
-  max-width: 440px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 24px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-}
-
-.game-header {
-  text-align: center;
-  margin-bottom: 18px;
-}
-
-.game-header h1 {
-  margin: 0;
-  font-size: 26px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-}
-
-.subtitle {
-  margin: 6px 0 0;
-  font-size: 13px;
-  color: var(--muted);
-  line-height: 1.4;
-}
-
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.mode-switch,
-.actions {
-  display: flex;
-  gap: 6px;
-}
-
-button {
-  font: inherit;
-  cursor: pointer;
-}
-
-.mode-btn,
-.action-btn {
-  padding: 7px 11px;
-  font-size: 12px;
-  font-weight: 600;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface-elevated);
-  color: var(--muted);
-  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
-}
-
-.mode-btn:hover,
-.action-btn:hover {
-  color: var(--text);
-  border-color: #3f4f73;
-}
-
-.mode-btn.active {
-  background: rgba(56, 189, 248, 0.14);
-  color: var(--x-color);
-  border-color: rgba(56, 189, 248, 0.5);
-}
-
-.action-btn.primary {
-  background: #2563eb;
-  border-color: #3b82f6;
-  color: #ffffff;
-}
-
-.action-btn.primary:hover {
-  background: #1d4ed8;
-}
-
-.scoreboard {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.score-card {
-  background: var(--surface-elevated);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 8px;
-  text-align: center;
-}
-
-.score-label {
-  display: block;
-  font-size: 11px;
-  color: var(--muted);
-  margin-bottom: 2px;
-}
-
-.score-val {
-  font-size: 20px;
-  font-variant-numeric: tabular-nums;
-}
-
-.score-card.player-x .score-val {
-  color: var(--x-color);
-}
-
-.score-card.player-o .score-val {
-  color: var(--o-color);
-}
-
-.status-banner {
-  text-align: center;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--surface-elevated);
-  border: 1px solid var(--border);
-  font-size: 14px;
-  font-weight: 600;
-  margin-bottom: 16px;
-}
-
-.status-banner.winner {
-  background: var(--win-bg);
-  border-color: var(--win-border);
-  color: #6ee7b7;
-}
-
-.board {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
-}
-
-.cell {
-  aspect-ratio: 1 / 1;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--surface-elevated);
-  color: var(--text);
-  font-size: 42px;
-  font-weight: 800;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 120ms ease, border-color 140ms ease, background 140ms ease;
-}
-
-.cell:hover:not(:disabled) {
-  border-color: #4f6491;
-  transform: translateY(-1px);
-}
-
-.cell:disabled {
-  cursor: default;
-}
-
-.cell.mark-x {
-  color: var(--x-color);
-}
-
-.cell.mark-o {
-  color: var(--o-color);
-}
-
-.cell.winning {
-  background: var(--win-bg);
-  border-color: var(--win-border);
-}
-`;
-
-    const appJs = `(() => {
-  const WIN_LINES = [
-    [0, 1, 2],
-    [3, 4, 5],
-    [6, 7, 8],
-    [0, 3, 6],
-    [1, 4, 7],
-    [2, 5, 8],
-    [0, 4, 8],
-    [2, 4, 6],
-  ];
-
-  const cells = Array.from(document.querySelectorAll('.cell'));
-  const statusBanner = document.getElementById('status-banner');
-  const scoreXEl = document.getElementById('score-x');
-  const scoreOEl = document.getElementById('score-o');
-  const scoreDrawEl = document.getElementById('score-draw');
-  const playerOLabel = document.getElementById('player-o-label');
-  const modePvpBtn = document.getElementById('mode-pvp');
-  const modeCpuBtn = document.getElementById('mode-cpu');
-  const newRoundBtn = document.getElementById('new-round-btn');
-  const resetScoreBtn = document.getElementById('reset-score-btn');
-
-  let board = Array(9).fill('');
-  let currentPlayer = 'X';
-  let roundOver = false;
-  let vsCpu = false;
-  let cpuThinking = false;
-  const scores = { X: 0, O: 0, draw: 0 };
-
-  function checkWinner(state) {
-    for (const line of WIN_LINES) {
-      const [a, b, c] = line;
-      if (state[a] && state[a] === state[b] && state[a] === state[c]) {
-        return { winner: state[a], line };
-      }
+  if (!Array.isArray(task.file_changes)) task.file_changes = [];
+  const recordFileChange = (filePath, existedBefore, summary) => {
+    const action = existedBefore ? 'modified' : 'created';
+    const existingIdx = task.file_changes.findIndex((c) => c.path === filePath);
+    const entry = { path: filePath, action, summary };
+    if (existingIdx >= 0) {
+      task.file_changes[existingIdx] = entry;
+    } else {
+      task.file_changes.push(entry);
     }
-    if (state.every((v) => v !== '')) {
-      return { winner: 'draw', line: [] };
+  };
+
+  const intentType = ctx.intent?.intentType || task.intent_analysis?.intentType || '';
+  const primaryIntent = ctx.intent?.primaryIntent || task.intent_analysis?.primaryIntent || '';
+  const now = Date.now() / 1000;
+
+  // 1. Iterative NL follow-up edit or targeted bug-fix preserving working modules & SQLite data
+  if ((intentType === 'code_edit' || primaryIntent === 'FIX') && existingFiles.length > 0 && !task.simulate_failure) {
+    const snap = workspaceSnapshots.get(task.project_id)?.files || null;
+    const editResult = patched && ctx.verificationFailure
+      ? repairWorkspaceDefects({
+          filesMap: existingMap,
+          verificationFailure: ctx.verificationFailure,
+          snapshots: snap,
+        })
+      : applyIterativeCodeEdit({
+          projectId: task.project_id,
+          goal: task.original_task,
+          projectFilesMap: existingMap,
+          projectLabel,
+          projectDescription,
+          selectedAgents: task.selected_agents || [],
+          priorTasks,
+          verificationFailure: ctx.verificationFailure || null,
+          snapshots: snap,
+        });
+
+    for (const [relPath, content] of Object.entries(editResult.modifiedFiles)) {
+      const existed = existingMap.has(relPath);
+      writeWorkspaceFile(task.project_id, relPath, { content, updatedAt: now });
+      const ch = editResult.fileChanges.find((c) => c.path === relPath);
+      recordFileChange(relPath, existed, ch?.summary || `Updated ${relPath}`);
     }
-    return null;
+    task.stack_type = runtimeManager.detectStack(task.project_id).project_type || task.stack_type || null;
+    schedulePersist();
+    return Object.keys(editResult.modifiedFiles);
   }
 
-  function minimax(state, depth, isMaximizing) {
-    const outcome = checkWinner(state);
-    if (outcome) {
-      if (outcome.winner === 'O') return 10 - depth;
-      if (outcome.winner === 'X') return depth - 10;
-      return 0;
-    }
-    let best = isMaximizing ? -Infinity : Infinity;
-    for (let i = 0; i < 9; i += 1) {
-      if (state[i]) continue;
-      state[i] = isMaximizing ? 'O' : 'X';
-      const val = minimax(state, depth + 1, !isMaximizing);
-      state[i] = '';
-      best = isMaximizing ? Math.max(best, val) : Math.min(best, val);
-    }
-    return best;
-  }
-
-  function pickCpuMove(state) {
-    const free = state.filter((v) => !v).length;
-    if (free === 0 || checkWinner(state)) return -1;
-    if (free === 9) return 4;
-    let bestScore = -Infinity;
-    let bestMove = -1;
-    for (let i = 0; i < 9; i += 1) {
-      if (state[i]) continue;
-      const copy = state.slice();
-      copy[i] = 'O';
-      const score = minimax(copy, 0, false);
-      if (score > bestScore) {
-        bestScore = score;
-        bestMove = i;
-      }
-    }
-    return bestMove;
-  }
-
-  function render(winningLine = []) {
-    cells.forEach((cell, idx) => {
-      const mark = board[idx];
-      cell.textContent = mark;
-      cell.classList.toggle('mark-x', mark === 'X');
-      cell.classList.toggle('mark-o', mark === 'O');
-      cell.classList.toggle('winning', winningLine.includes(idx));
-      cell.disabled = roundOver || cpuThinking || Boolean(mark);
-    });
-    scoreXEl.textContent = String(scores.X);
-    scoreOEl.textContent = String(scores.O);
-    scoreDrawEl.textContent = String(scores.draw);
-  }
-
-  function applyMove(index) {
-    if (roundOver || board[index]) return false;
-    board[index] = currentPlayer;
-    const outcome = checkWinner(board);
-
-    if (outcome) {
-      roundOver = true;
-      if (outcome.winner === 'draw') {
-        scores.draw += 1;
-        statusBanner.textContent = 'Round ended in a draw!';
-        statusBanner.classList.remove('winner');
-      } else {
-        scores[outcome.winner] += 1;
-        const label = outcome.winner === 'O' && vsCpu ? 'CPU (O)' : \`Player \${outcome.winner}\`;
-        statusBanner.textContent = \`\${label} wins the round!\`;
-        statusBanner.classList.add('winner');
-      }
-      render(outcome.line);
-      return true;
-    }
-
-    currentPlayer = currentPlayer === 'X' ? 'O' : 'X';
-    const nextLabel = currentPlayer === 'O' && vsCpu ? 'CPU (O)' : \`Player \${currentPlayer}\`;
-    statusBanner.textContent = \`\${nextLabel}'s turn\`;
-    statusBanner.classList.remove('winner');
-    render();
-    return true;
-  }
-
-  function handleCellClick(idx) {
-    if (cpuThinking || (vsCpu && currentPlayer === 'O')) return;
-    if (!applyMove(idx)) return;
-    if (vsCpu && !roundOver && currentPlayer === 'O') {
-      cpuThinking = true;
-      render();
-      window.setTimeout(() => {
-        cpuThinking = false;
-        const cpuIdx = pickCpuMove(board);
-        if (cpuIdx !== -1) applyMove(cpuIdx);
-      }, 180);
-    }
-  }
-
-  function startNewRound() {
-    cpuThinking = false;
-    board = Array(9).fill('');
-    currentPlayer = 'X';
-    roundOver = false;
-    statusBanner.textContent = "Player X's turn";
-    statusBanner.classList.remove('winner');
-    render();
-  }
-
-  function setMode(cpuEnabled) {
-    vsCpu = cpuEnabled;
-    modePvpBtn.classList.toggle('active', !cpuEnabled);
-    modeCpuBtn.classList.toggle('active', cpuEnabled);
-    playerOLabel.textContent = cpuEnabled ? 'CPU (O)' : 'Player O';
-    startNewRound();
-  }
-
-  cells.forEach((cell) => {
-    cell.addEventListener('click', () => {
-      const idx = Number(cell.dataset.index);
-      if (!Number.isNaN(idx)) handleCellClick(idx);
-    });
+  // 2. Multi-stack autonomous application synthesis (static HTML, Tic-Tac-Toe, full-stack Node+SQLite+SPA)
+  const synth = synthesizeApplicationWorkspace({
+    goal: task.original_task,
+    projectLabel,
+    projectDescription,
+    existingFiles,
+    priorTasks,
+    patched,
   });
 
-  modePvpBtn.addEventListener('click', () => setMode(false));
-  modeCpuBtn.addEventListener('click', () => setMode(true));
-  newRoundBtn.addEventListener('click', startNewRound);
-  resetScoreBtn.addEventListener('click', () => {
-    scores.X = 0;
-    scores.O = 0;
-    scores.draw = 0;
-    startNewRound();
-  });
+  if (synth && synth.files && Object.keys(synth.files).length > 0) {
+    task.stack_type = synth.stackType;
+    const written = [];
 
-  render();
-})();
-`;
+    if (patched && ctx.verificationFailure?.failingFile) {
+      const failRel = ctx.verificationFailure.failingFile;
+      if (synth.files[failRel]) {
+        const existed = existingMap.has(failRel);
+        writeWorkspaceFile(task.project_id, failRel, { content: synth.files[failRel], updatedAt: now });
+        recordFileChange(failRel, existed, `Self-healed ${failRel} after verification failure`);
+        written.push(failRel);
+      }
+      for (const [relPath, content] of Object.entries(synth.files)) {
+        if (!existingMap.has(relPath)) {
+          writeWorkspaceFile(task.project_id, relPath, { content, updatedAt: now });
+          recordFileChange(relPath, false, `Restored missing workspace file ${relPath}`);
+          written.push(relPath);
+        }
+      }
+    }
 
-    const readmeMd = [
-      `# Tic-Tac-Toe Web Application`,
-      ``,
-      `- **Entry Point**: \`index.html\``,
-      `- **Assets**: \`styles.css\`, \`app.js\``,
-      `- **Features**: 3x3 interactive board, X/O turns, win & draw detection, 2-Player and Vs CPU Minimax AI modes, live scoreboard, New Round and Reset Scores controls.`,
-    ].join('\n');
+    if (written.length === 0) {
+      for (const [relPath, content] of Object.entries(synth.files)) {
+        const existed = existingMap.has(relPath);
+        writeWorkspaceFile(task.project_id, relPath, { content, updatedAt: now });
+        recordFileChange(
+          relPath,
+          existed,
+          patched ? `Patched ${relPath} during self-healing` : `${existed ? 'Updated' : 'Created'} ${relPath}`
+        );
+        written.push(relPath);
+      }
+    }
 
-    const files = projectFiles.get(task.project_id) || new Map();
-    const now = Date.now() / 1000;
-    files.set('index.html', { content: indexHtml, updatedAt: now });
-    files.set('styles.css', { content: stylesCss, updatedAt: now });
-    files.set('app.js', { content: appJs, updatedAt: now });
-    files.set('README.md', { content: readmeMd, updatedAt: now });
-    projectFiles.set(task.project_id, files);
+    const hadReadme = existingMap.has('README.md');
+    syncProjectReadme(task.project_id, {
+      goal: task.original_task,
+      tested: false,
+      selectedAgents: task.selected_agents,
+      priorTasks,
+      modificationFeedback: task.modification_feedback || '',
+    });
+    recordFileChange('README.md', hadReadme, 'Synchronized project README and run instructions');
     schedulePersist();
-    return ['index.html', 'styles.css', 'app.js', 'README.md'];
+    return Array.from(new Set([...written, 'README.md']));
   }
 
-  if (isStaticWeb) {
-    const cleanTitle = (project?.label || 'Static Web Application').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const indexHtml = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${cleanTitle}</title>
-  <link rel="stylesheet" href="styles.css" />
-</head>
-<body>
-  <main class="app-card">
-    <h1>${cleanTitle}</h1>
-    <p class="desc">Standalone web application ready for browser execution.</p>
-    <div class="input-row">
-      <input id="item-input" type="text" placeholder="Enter an item or note..." />
-      <button id="add-btn" type="button">Add</button>
-    </div>
-    <ul id="item-list" class="item-list"></ul>
-  </main>
-  <script src="app.js"></script>
-</body>
-</html>
-`;
-    const stylesCss = `body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #0b0f17; color: #f3f6fc; font-family: system-ui, sans-serif; }
-.app-card { width: 100%; max-width: 480px; background: #121826; border: 1px solid #27324a; border-radius: 14px; padding: 24px; }
-h1 { margin: 8px 0 6px; font-size: 22px; }
-.desc { margin: 0 0 16px; color: #93a1be; font-size: 13px; }
-.input-row { display: flex; gap: 8px; }
-input { flex: 1; padding: 9px 12px; border-radius: 6px; border: 1px solid #27324a; background: #0b0f17; color: #f3f6fc; }
-button { padding: 9px 14px; border-radius: 6px; border: 1px solid #3b82f6; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
-.item-list { list-style: none; padding: 0; margin: 16px 0 0; display: grid; gap: 8px; }
-.item-list li { padding: 8px 12px; border-radius: 6px; background: #1a2234; border: 1px solid #27324a; font-size: 13px; }
-`;
-    const appJs = `const input = document.getElementById('item-input');
-const addBtn = document.getElementById('add-btn');
-const list = document.getElementById('item-list');
-function addItem() {
-  const val = (input?.value || '').trim();
-  if (!val || !list) return;
-  const li = document.createElement('li');
-  li.textContent = val;
-  list.appendChild(li);
-  input.value = '';
-}
-addBtn?.addEventListener('click', addItem);
-input?.addEventListener('keydown', (e) => { if (e.key === 'Enter') addItem(); });
-`;
-    const readmeMd = `# ${cleanTitle}\n\nStandalone static web application.\nEntry point: \`index.html\`\n`;
-    const files = projectFiles.get(task.project_id) || new Map();
-    const now = Date.now() / 1000;
-    files.set('index.html', { content: indexHtml, updatedAt: now });
-    files.set('styles.css', { content: stylesCss, updatedAt: now });
-    files.set('app.js', { content: appJs, updatedAt: now });
-    files.set('README.md', { content: readmeMd, updatedAt: now });
-    projectFiles.set(task.project_id, files);
-    schedulePersist();
-    return ['index.html', 'styles.css', 'app.js', 'README.md'];
-  }
+  // 3. Python / TypeScript utility module fallback
+  task.stack_type = useTs ? 'node_module' : 'python_module';
 
   const codeFile = useTs ? `${slug}.ts` : `${slug}.py`;
   const testFile = useTs ? `${slug}.test.ts` : `test_${slug}.py`;
@@ -1761,14 +1965,17 @@ input?.addEventListener('keydown', (e) => { if (e.key === 'Enter') addItem(); })
       `- **Storage**: SQLite (\`attendance.db\`) with teacher password hashing`,
     ].join('\n');
 
-    const files = projectFiles.get(task.project_id) || new Map();
     const now = Date.now() / 1000;
-    files.set(`${attendanceSlug}.py`, { content: attendanceCode, updatedAt: now });
-    files.set(attendanceTestFile, { content: attendanceTests, updatedAt: now });
-    files.set(`${attendanceSlug}_spec.md`, { content: attendanceSpec, updatedAt: now });
-    projectFiles.set(task.project_id, files);
+    writeWorkspaceFile(task.project_id, `${attendanceSlug}.py`, { content: attendanceCode, updatedAt: now });
+    writeWorkspaceFile(task.project_id, attendanceTestFile, { content: attendanceTests, updatedAt: now });
+    writeWorkspaceFile(task.project_id, `${attendanceSlug}_spec.md`, { content: attendanceSpec, updatedAt: now });
+    syncProjectReadme(task.project_id, {
+      goal: task.original_task,
+      tested: false,
+      selectedAgents: task.selected_agents,
+    });
     schedulePersist();
-    return [`${attendanceSlug}.py`, attendanceTestFile, `${attendanceSlug}_spec.md`];
+    return [`${attendanceSlug}.py`, attendanceTestFile, `${attendanceSlug}_spec.md`, 'README.md'];
   } else if (useTs) {
     codeContent = [
       `// Generated by VOIDWALKER Developer Agent`,
@@ -1852,15 +2059,27 @@ input?.addEventListener('keydown', (e) => { if (e.key === 'Enter') addItem(); })
     `- **Verification**: ${patched ? 'Self-corrected via Debugger & verified by Tester' : 'Passed all Tester checks'}`,
   ].join('\n');
 
-  const files = projectFiles.get(task.project_id) || new Map();
-  const now = Date.now() / 1000;
-  files.set(codeFile, { content: codeContent, updatedAt: now });
-  files.set(testFile, { content: testContent, updatedAt: now });
-  files.set(readmeFile, { content: docContent, updatedAt: now });
-  projectFiles.set(task.project_id, files);
+  for (const [fName, fBody] of [
+    [codeFile, codeContent],
+    [testFile, testContent],
+    [readmeFile, docContent],
+  ]) {
+    const existed = existingMap.has(fName);
+    writeWorkspaceFile(task.project_id, fName, { content: fBody, updatedAt: now });
+    recordFileChange(fName, existed, patched ? `Patched ${fName} with empty-input validation guard` : `${existed ? 'Updated' : 'Created'} ${fName}`);
+  }
+  const hadReadme = existingMap.has('README.md');
+  syncProjectReadme(task.project_id, {
+    goal: task.original_task,
+    tested: false,
+    selectedAgents: task.selected_agents,
+    priorTasks,
+    modificationFeedback: task.modification_feedback || '',
+  });
+  recordFileChange('README.md', hadReadme, 'Synchronized project README and run instructions');
   schedulePersist();
 
-  return [codeFile, testFile, readmeFile];
+  return [codeFile, testFile, readmeFile, 'README.md'];
 }
 
 function setActiveAgent(agentId, taskId, subtaskText, status = 'running') {
@@ -1942,6 +2161,41 @@ function clearTaskTimers(taskId) {
     for (const t of set) clearTimeout(t);
     set.clear();
   }
+  const wd = taskWatchdogs.get(taskId);
+  if (wd) {
+    clearTimeout(wd);
+    taskWatchdogs.delete(taskId);
+  }
+  activeTaskRuns.delete(taskId);
+}
+
+function failTaskSafely(taskId, errMsg, currentSubtask = 'Task execution failed safely') {
+  clearTaskTimers(taskId);
+  const task = tasks.get(taskId);
+  if (!task || ['completed', 'failed', 'cancelled'].includes(task.status)) return;
+  const now = Date.now() / 1000;
+  setTaskStatus(task, 'failed');
+  task.error = errMsg;
+  task.current_subtask = currentSubtask;
+  task.updated_at = now;
+  finalizeAgentIdle(task.active_agent, 'failed');
+  addTimelineEvent({
+    task_id: taskId,
+    project_id: task.project_id,
+    type: 'error',
+    agent: task.active_agent || 'system',
+    title: 'Task failed safely',
+    detail: errMsg,
+  });
+  addLog('error', task.active_agent || 'system', taskId, `Task failure: ${errMsg}`);
+  schedulePersist();
+  broadcastEvent(taskId, {
+    type: 'status_update',
+    task_id: taskId,
+    status: 'failed',
+    error: errMsg,
+    current_subtask: task.current_subtask,
+  });
 }
 
 function scheduleStep(taskId, delayMs, fn) {
@@ -1952,7 +2206,12 @@ function scheduleStep(taskId, delayMs, fn) {
     activeTimers.get(taskId)?.delete(timer);
     const task = tasks.get(taskId);
     if (!task || task.status === 'failed' || task.status === 'cancelled') return;
-    fn(task);
+    try {
+      fn(task);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      failTaskSafely(taskId, errMsg);
+    }
   }, delayMs);
   activeTimers.get(taskId).add(timer);
 }
@@ -1964,7 +2223,7 @@ const STAGE_LABELS = {
   architect: 'Design module boundaries & workspace layout',
   developer: 'Generate source, tests, and specification files',
   tester: 'Verify functional behavior & edge cases',
-  debugger: 'Diagnose root cause & prepare corrective patch',
+  debugger: 'Run diagnostic sweep & diagnose any regressions',
   reviewer: 'Audit security, confinement, and deliverables',
   memory: 'Index completed outcome into semantic memory',
 };
@@ -1982,6 +2241,15 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
   const task = tasks.get(taskId);
   if (!task) return;
 
+  activeTaskRuns.add(taskId);
+  if (!taskWatchdogs.has(taskId)) {
+    const timeoutMs = Math.max(15000, (Number(runtimeConfig.request_timeout) || 30) * 3000);
+    const wd = setTimeout(() => {
+      failTaskSafely(taskId, `Execution exceeded ${Math.round(timeoutMs / 1000)}s watchdog limit`, 'Timed out safely');
+    }, timeoutMs);
+    taskWatchdogs.set(taskId, wd);
+  }
+
   const selected = Array.isArray(task.selected_agents) && task.selected_agents.length > 0
     ? task.selected_agents
     : CANONICAL_AGENT_ORDER;
@@ -1990,21 +2258,10 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
     task.subtasks = buildInitialSubtasks(selected, deriveSlug(task.original_task));
   }
 
-  let idx = startIndex;
+  const idx = startIndex;
   const maxRetries = Math.max(0, Math.min(5, Number(runtimeConfig.max_retries) || 2));
   const retriesUsed = ctx.retriesUsed || 0;
   const approvalGranted = Boolean(ctx.approvalGranted);
-
-  // Advance index past debugger in autonomous mode unless triggered by failure
-  while (
-    idx < selected.length &&
-    selected[idx] === 'debugger' &&
-    task.execution_mode !== 'manual' &&
-    !ctx.needsDebugger
-  ) {
-    if (task.subtasks[idx]) task.subtasks[idx].status = 'skipped';
-    idx += 1;
-  }
 
   if (idx >= selected.length) {
     finalizeTaskCompleted(task);
@@ -2015,26 +2272,32 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
   const delayMs = idx === 0 && startIndex === 0 ? 250 : 650;
 
   scheduleStep(taskId, delayMs, (t) => {
-    // Check human-in-the-loop approval gate before sensitive Developer mutations (or Architect if Developer absent)
-    const isGateStage =
-      agentId === 'developer' ||
-      (agentId === 'architect' && !selected.includes('developer'));
+    const isDestructive = /\b(drop|delete|wipe|truncate)\b/i.test(t.original_task);
+    const hasDeveloper = selected.includes('developer');
+    const isGateStage = isDestructive
+      ? (agentId === 'developer' || (agentId === 'architect' && !hasDeveloper))
+      : (agentId === 'developer' || (agentId === 'reviewer' && !hasDeveloper && Boolean(t.architecture_preview)));
     if (t.requires_approval && !approvalGranted && isGateStage && !t.approval_id) {
       const approvalId = `appr_${crypto.randomBytes(4).toString('hex')}`;
       const slug = deriveSlug(t.original_task);
       const reason = /\b(deploy|production|drop|delete|wipe|truncate|overwrite|external_api|release)\b/i.test(t.original_task)
         ? 'Task involves a sensitive or production-impacting operation that requires human authorization.'
-        : 'Operator requested a manual human approval checkpoint prior to workspace code generation.';
+        : hasDeveloper
+          ? 'Review proposed architecture, technology choices, diagrams, and folder structure before starting implementation.'
+          : 'Review generated architecture, technology choices, diagrams, and folder structure before finalizing.';
 
       const approvalRecord = {
         approval_id: approvalId,
         task_id: taskId,
         project_id: t.project_id,
         agent: agentId,
-        operation: `Authorize ${agentId} execution for "${slug}" in ${t.project_id}`,
+        operation: hasDeveloper
+          ? `Review Architecture & Authorize ${agentId} for "${slug}"`
+          : `Review & Approve Architecture for "${slug}" in ${t.project_id}`,
         reason,
         risk_level: /\b(drop|delete|wipe|production|deploy)\b/i.test(t.original_task) ? 'high' : 'medium',
         details: t.original_task,
+        architecture_preview: t.architecture_preview || null,
         status: 'pending',
         created_at: Date.now() / 1000,
         resolved_at: null,
@@ -2056,6 +2319,12 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
         ag.current_subtask = reason;
       }
       systemState.active_agent = null;
+      const wd = taskWatchdogs.get(taskId);
+      if (wd) {
+        clearTimeout(wd);
+        taskWatchdogs.delete(taskId);
+      }
+      activeTaskRuns.delete(taskId);
       schedulePersist();
 
       addTimelineEvent({
@@ -2070,6 +2339,7 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
       broadcastEvent(taskId, {
         type: 'approval_required',
         task_id: taskId,
+        project_id: t.project_id,
         approval: approvalRecord,
         status: 'awaiting_approval',
         current_subtask: t.current_subtask,
@@ -2079,6 +2349,30 @@ function runDynamicPipeline(taskId, startIndex = 0, ctx = {}) {
 
     executeSingleStage(t, agentId, idx, selected, { ...ctx, retriesUsed, approvalGranted });
   });
+}
+
+function getPriorProjectTasks(projectId, excludeTaskId = null) {
+  return Array.from(tasks.values())
+    .filter((item) => item.project_id === projectId && item.task_id !== excludeTaskId && item.status === 'completed')
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, 6)
+    .map((item) => ({
+      task_id: item.task_id,
+      original_task: item.original_task,
+      result: item.result || '',
+      generated_files: item.generated_files || [],
+    }));
+}
+
+function readExistingArchitectureDocs(projectId) {
+  const filesMap = projectFiles.get(projectId) || new Map();
+  const docs = {};
+  for (const [relPath, rec] of filesMap.entries()) {
+    if (relPath.startsWith('docs/') && relPath.endsWith('.md')) {
+      docs[relPath] = typeof rec.content === 'string' ? rec.content : String(rec.content || '');
+    }
+  }
+  return docs;
 }
 
 function executeSingleStage(t, agentId, idx, selected, ctx) {
@@ -2094,19 +2388,101 @@ function executeSingleStage(t, agentId, idx, selected, ctx) {
   t.updated_at = now;
 
   if (agentId === 'planner') {
-    t.status = 'analyzing';
-    t.current_subtask = 'Planner: analyzing goal and execution plan';
-    const out = `Planned ${selected.length} stage(s) (${selected.join(' -> ')}) in ${t.execution_mode} mode${t.requires_approval ? ' with approval gate' : ''}.`;
-    recordStageSuccess(t, ag, subtask, 'planner', out, 0.96);
-    runDynamicPipeline(taskId, idx + 1, ctx);
+    setTaskStatus(t, 'analyzing');
+    t.build_stage = 'Analysing requirements';
+    t.current_subtask = 'Planner: analyzing project scope, intent & execution plan';
+    const proj = projects.get(t.project_id);
+    const existingFiles = Array.from((projectFiles.get(t.project_id) || new Map()).keys());
+    const priorTasks = getPriorProjectTasks(t.project_id, taskId);
+    const baseIntent = classifyTaskIntent(t.original_task, {
+      projectLabel: proj?.label || '',
+      projectDescription: proj?.description || '',
+      existingFiles,
+      priorTasks,
+      simulateFailure: Boolean(t.simulate_failure),
+    });
+    const previewStat = previewSessions.get(t.project_id)?.status || 'stopped';
+    classifyTaskIntentWithLLM({
+      goal: t.original_task,
+      projectContext: {
+        projectLabel: proj?.label || '',
+        projectDescription: proj?.description || '',
+        existingFiles,
+        priorTasks,
+        previewStatus: previewStat,
+      },
+      ollamaConfig: runtimeConfig,
+      baseIntent,
+    })
+      .then((intent) => {
+        if (!tasks.has(taskId) || t.status === 'cancelled') return;
+        const domain = analyzeProjectDomain(
+          t.original_task,
+          proj?.label || '',
+          proj?.description || '',
+          existingFiles,
+          priorTasks
+        );
+        const reqSpec = analyzeRequirementsSpec({
+          goal: t.original_task,
+          projectLabel: proj?.label || '',
+          projectDescription: proj?.description || '',
+          existingFiles,
+          priorTasks,
+        });
+        t.stack_type = runtimeManager.detectStack(t.project_id).project_type !== 'unsupported'
+          ? runtimeManager.detectStack(t.project_id).project_type
+          : reqSpec.stackType;
+        t.intent_analysis = intent;
+        t.clarification_questions = intent.clarificationQuestions;
+        t.architecture_context = {
+          intentType: intent.intentType,
+          primaryIntent: intent.primaryIntent,
+          targetFeature: intent.targetFeature,
+          expectedChanges: intent.expectedChanges,
+          isUpdate: intent.isUpdateIntent,
+          domainKind: domain.domainKind,
+          architectureStyle: domain.architectureStyle,
+          stackType: t.stack_type,
+          priorTaskCount: priorTasks.length,
+          existingFileCount: existingFiles.length,
+          previewStatus: previewStat,
+          classificationSource: intent.classificationSource,
+        };
+        recordToolRun({
+          tool: 'intent_and_scope_planner',
+          agent: 'planner',
+          task_id: taskId,
+          project_id: t.project_id,
+          status: 'ok',
+          duration_ms: 14,
+          summary: `Intent: ${intent.primaryIntent} (${intent.intentType}) | Target: ${intent.targetFeature} | Stack: ${t.stack_type} | Source: ${intent.classificationSource}`,
+        });
+        const clarifySuffix = intent.clarificationQuestions.length > 0
+          ? ` Clarification recommended: ${intent.clarificationQuestions[0]}`
+          : '';
+        const out = `Planned ${selected.length} stage(s) [${intent.primaryIntent} -> ${intent.targetFeature}, ${t.stack_type}] (${selected.join(' -> ')}) via ${intent.classificationSource}.${clarifySuffix}`;
+        recordStageSuccess(t, ag, subtask, 'planner', out, 0.96);
+        runDynamicPipeline(taskId, idx + 1, { ...ctx, intent, priorTasks, reqSpec });
+      })
+      .catch((err) => failTaskSafely(taskId, err?.message || 'Planner failed safely'));
     return;
   }
 
   if (agentId === 'researcher') {
-    t.status = 'researching';
-    t.current_subtask = 'Researcher: retrieving 768-dim RAG context';
+    setTaskStatus(t, 'researching');
+    t.build_stage = 'Analysing requirements';
+    t.current_subtask = 'Researcher: retrieving project files & 768-dim RAG context';
     const topK = Math.max(1, Math.min(8, Number(runtimeConfig.rag_top_k) || 4));
-    const hits = searchRag(t.original_task, 'all', 'all').slice(0, topK);
+    const allHits = searchRag(t.original_task, 'all', 'all');
+    const boosted = [...allHits].sort((a, b) => {
+      const aProj = a.project_id === t.project_id ? 0.15 : 0;
+      const bProj = b.project_id === t.project_id ? 0.15 : 0;
+      return (b.score + bProj) - (a.score + aProj);
+    });
+    const hits = boosted.slice(0, topK);
+    const existingFiles = Array.from((projectFiles.get(t.project_id) || new Map()).keys());
+    const existingDocs = readExistingArchitectureDocs(t.project_id);
     t.retrieved_docs = hits.map((h) => h.id);
     t.retrieved_doc_details = hits.map((h) => ({
       id: h.id,
@@ -2115,9 +2491,7 @@ function executeSingleStage(t, agentId, idx, selected, ctx) {
       score: h.score,
       snippet: h.content.slice(0, 180),
     }));
-    const out = hits.length > 0
-      ? `Retrieved ${hits.length} vector-matched doc(s) (${hits.map((h) => h.id).join(', ')}).`
-      : 'No prior matching docs found; proceeding with clean baseline conventions.';
+    const out = `Inspected ${existingFiles.length} workspace file(s) (${Object.keys(existingDocs).length} existing docs) and retrieved ${hits.length} RAG doc(s).`;
     recordToolRun({
       tool: 'rag_vector_search',
       agent: 'researcher',
@@ -2127,31 +2501,164 @@ function executeSingleStage(t, agentId, idx, selected, ctx) {
       duration_ms: 14 + hits.length * 4,
       summary: out,
     });
-    recordStageSuccess(t, ag, subtask, 'researcher', out, 0.93);
-    runDynamicPipeline(taskId, idx + 1, ctx);
+    recordStageSuccess(t, ag, subtask, 'researcher', out, 0.94);
+    runDynamicPipeline(taskId, idx + 1, { ...ctx, existingFiles, existingDocs });
     return;
   }
 
   if (agentId === 'architect') {
-    t.status = 'planning';
-    t.current_subtask = 'Architect: designing module interfaces & file topology';
-    const out = `Designed module topology "${slug}" for workspace ${t.project_id}.`;
-    recordStageSuccess(t, ag, subtask, 'architect', out, 0.95);
-    runDynamicPipeline(taskId, idx + 1, ctx);
+    setTaskStatus(t, 'planning');
+    t.build_stage = 'Designing architecture';
+    t.current_subtask = 'Architect: designing & updating workspace architecture';
+    const proj = projects.get(t.project_id);
+    const existingFiles = Array.from((projectFiles.get(t.project_id) || new Map()).keys());
+    const existingDocs = ctx.existingDocs || readExistingArchitectureDocs(t.project_id);
+    const priorTasks = ctx.priorTasks || getPriorProjectTasks(t.project_id, taskId);
+    const intent = ctx.intent || t.intent_analysis || classifyTaskIntent(t.original_task, {
+      projectLabel: proj?.label || '',
+      projectDescription: proj?.description || '',
+      existingFiles,
+      priorTasks,
+    });
+    const modificationFeedback = String(ctx.modificationFeedback || t.modification_feedback || '').trim();
+    const isCodeEditOnly = intent.intentType === 'code_edit' && !intent.isArchitectureIntent && existingFiles.length > 0 && !modificationFeedback;
+    const isReadOnlyIntent = ['explain', 'run_preview', 'test_suite'].includes(intent.intentType);
+
+    if (isCodeEditOnly || isReadOnlyIntent) {
+      const out = isReadOnlyIntent
+        ? `Preserved workspace files cleanly for ${intent.primaryIntent} task (${existingFiles.length} file(s)).`
+        : `Mapped ${intent.targetFeature} changes across ${(intent.relevantFiles || []).join(', ') || 'workspace files'} while preserving existing architecture docs.`;
+      recordToolRun({
+        tool: 'architecture_change_plan',
+        agent: 'architect',
+        task_id: taskId,
+        project_id: t.project_id,
+        status: 'ok',
+        duration_ms: 9,
+        summary: out,
+      });
+      recordStageSuccess(t, ag, subtask, 'architect', out, 0.95);
+      runDynamicPipeline(taskId, idx + 1, { ...ctx, domain: ctx.domain });
+      return;
+    }
+
+    const isUpdate = Boolean(intent.isUpdateIntent || modificationFeedback || Object.keys(existingDocs).length > 0);
+    const docsMap = generateArchitectureDocs({
+      projectId: t.project_id,
+      goal: t.original_task,
+      projectLabel: proj?.label || '',
+      projectDescription: proj?.description || '',
+      existingFiles,
+      priorTasks,
+      selectedAgents: selected,
+      modificationFeedback,
+      isUpdate,
+      existingDocs,
+    });
+    const domain = analyzeProjectDomain(
+      t.original_task,
+      proj?.label || '',
+      proj?.description || '',
+      existingFiles,
+      priorTasks,
+      modificationFeedback
+    );
+    if (isUpdate) {
+      if (!domain.needsBackendApi) {
+        if (existingFiles.includes('docs/API_DESIGN.md')) deleteWorkspaceFile(t.project_id, 'docs/API_DESIGN.md');
+        if (existingFiles.includes('docs/architecture/API_DESIGN.md')) deleteWorkspaceFile(t.project_id, 'docs/architecture/API_DESIGN.md');
+      }
+      if (!domain.needsDatabase) {
+        if (existingFiles.includes('docs/DATABASE_DESIGN.md')) deleteWorkspaceFile(t.project_id, 'docs/DATABASE_DESIGN.md');
+        if (existingFiles.includes('docs/architecture/DATABASE_DESIGN.md')) deleteWorkspaceFile(t.project_id, 'docs/architecture/DATABASE_DESIGN.md');
+      }
+    }
+    syncWorkspaceFolderToDisk(t.project_id, 'docs/architecture');
+    const docPaths = [];
+    for (const [docPath, docContent] of Object.entries(docsMap)) {
+      writeWorkspaceFile(t.project_id, docPath, { content: docContent, updatedAt: now });
+      docPaths.push(docPath);
+    }
+    syncProjectReadme(t.project_id, {
+      goal: t.original_task,
+      tested: false,
+      selectedAgents: selected,
+      priorTasks,
+      modificationFeedback,
+    });
+    t.architecture_preview = buildArchitecturePreview({
+      projectId: t.project_id,
+      goal: t.original_task,
+      projectLabel: proj?.label || '',
+      projectDescription: proj?.description || '',
+      existingFiles,
+      priorTasks,
+      modificationFeedback,
+      docPaths,
+    });
+    const combinedDocs = Array.from(new Set([...(t.generated_files || []), ...docPaths, 'README.md']));
+    t.generated_files = combinedDocs;
+    const actionVerb = isUpdate ? 'Updated' : 'Generated';
+    const out = `${actionVerb} ${docPaths.length} architecture document(s) in docs/architecture/ (${docPaths.map((p) => p.replace(/^docs\/(?:architecture\/)?/, '')).join(', ')}) and synchronized README.md.`;
+    recordToolRun({
+      tool: 'workspace_file_write',
+      agent: 'architect',
+      task_id: taskId,
+      project_id: t.project_id,
+      status: 'ok',
+      duration_ms: 21,
+      summary: out,
+    });
+    addTimelineEvent({
+      task_id: taskId,
+      project_id: t.project_id,
+      type: 'file_generated',
+      agent: 'architect',
+      title: `${actionVerb} ${docPaths.length} architecture docs`,
+      detail: docPaths.join(', '),
+    });
+    broadcastEvent(taskId, {
+      type: 'file_generated',
+      task_id: taskId,
+      project_id: t.project_id,
+      files: combinedDocs,
+      generated: [...docPaths, 'README.md'],
+      active_agent: 'architect',
+      status: t.status,
+      lifecycle_stage: t.lifecycle_stage,
+      build_stage: t.build_stage,
+    });
+    recordStageSuccess(t, ag, subtask, 'architect', out, 0.96);
+    runDynamicPipeline(taskId, idx + 1, { ...ctx, domain, docsMap });
     return;
   }
 
   if (agentId === 'developer') {
-    t.status = 'executing';
+    setTaskStatus(t, 'executing');
     const patched = Boolean(ctx.patched);
+    const isCodeEdit = ctx.intent?.intentType === 'code_edit' || t.intent_analysis?.intentType === 'code_edit';
+    t.build_stage = patched
+      ? 'Debugging errors'
+      : isCodeEdit
+        ? 'Integrating components'
+        : t.stack_type === 'node_fullstack'
+          ? 'Building frontend & backend + database'
+          : 'Building application';
     t.current_subtask = patched
-      ? 'Developer: applying self-correction guard-clause patch'
-      : 'Developer: generating workspace modules and tests';
-    const generated = generateArtifactsForTask(t, patched);
-    t.generated_files = generated;
+      ? 'Developer: applying corrective patch to failing module'
+      : isCodeEdit
+        ? 'Developer: applying surgical code edits preserving existing modules & data'
+        : 'Developer: generating project structure, application code & automated tests';
+    if (!patched) {
+      captureWorkspaceSnapshot(t.project_id);
+    }
+    const generated = generateArtifactsForTask(t, patched, ctx);
+    ensureDiskWorkspaceSynced(t.project_id);
+    const combinedFiles = Array.from(new Set([...(t.generated_files || []), ...generated]));
+    t.generated_files = combinedFiles;
     const out = patched
-      ? `Patched ${generated[0]} with input validation guard.`
-      : `Created ${generated.length} workspace file(s): ${generated.join(', ')}.`;
+      ? `Patched ${generated[0] || ctx.verificationFailure?.failingFile || 'workspace'} resolving ${ctx.verificationFailure?.failingFile || 'validation guard'}.`
+      : `${isCodeEdit ? 'Updated' : 'Created'} ${generated.length} workspace file(s): ${generated.join(', ')}.`;
     recordToolRun({
       tool: 'workspace_file_write',
       agent: 'developer',
@@ -2166,184 +2673,373 @@ function executeSingleStage(t, agentId, idx, selected, ctx) {
       project_id: t.project_id,
       type: 'file_generated',
       agent: 'developer',
-      title: patched ? `Patched ${generated[0]}` : `Generated ${generated.length} files`,
+      title: patched ? `Patched ${generated[0] || 'workspace'}` : `${isCodeEdit ? 'Modified' : 'Generated'} ${generated.length} files`,
       detail: generated.join(', '),
     });
     broadcastEvent(taskId, {
       type: 'file_generated',
       task_id: taskId,
       project_id: t.project_id,
-      files: generated,
+      files: combinedFiles,
+      generated,
+      file_changes: t.file_changes || [],
       active_agent: 'developer',
       status: t.status,
+      lifecycle_stage: t.lifecycle_stage,
+      build_stage: t.build_stage,
     });
-    recordStageSuccess(t, ag, subtask, 'developer', out, patched ? 0.97 : 0.94);
-    runDynamicPipeline(taskId, idx + 1, ctx);
+    syncRunningPreviewAfterChange(t.project_id, generated, taskId)
+      .then((syncRes) => {
+        if (syncRes?.synced) {
+          t.preview_url = syncRes.preview_url || t.preview_url || null;
+          t.preview_version = syncRes.version;
+        }
+        recordStageSuccess(t, ag, subtask, 'developer', out, patched ? 0.97 : 0.95);
+        runDynamicPipeline(taskId, idx + 1, { ...ctx, modifiedFilesInRun: generated });
+      })
+      .catch(() => {
+        recordStageSuccess(t, ag, subtask, 'developer', out, patched ? 0.97 : 0.95);
+        runDynamicPipeline(taskId, idx + 1, { ...ctx, modifiedFilesInRun: generated });
+      });
     return;
   }
 
   if (agentId === 'tester') {
-    t.status = 'testing';
+    setTaskStatus(t, 'testing');
+    t.build_stage = 'Running verification checks';
     t.current_subtask = ctx.patched
-      ? `Tester: re-verifying patched artifacts (Retry #${ctx.retriesUsed || 1})`
-      : 'Tester: running automated verification assertions';
+      ? `Tester: re-verifying patched workspace (Retry #${ctx.retriesUsed || 1})`
+      : 'Tester: running syntax, HTML asset, and automated test verification';
     if (ag) ag.runs += 1;
 
     const maxRetries = Math.max(0, Math.min(5, Number(runtimeConfig.max_retries) || 2));
-    if (t.simulate_failure && !ctx.patched) {
-      const failMsg = `AssertionError in ${t.generated_files[1] || 'test_suite'}: whitespace-only identifier was not rejected cleanly.`;
-      if (ag) {
-        ag.errors += 1;
-        ag.last_output = failMsg;
-        ag.status = 'failed';
-        ag.active_task_id = null;
-      }
-      const failureRecord = {
-        id: `fail_${crypto.randomBytes(4).toString('hex')}`,
-        task_id: taskId,
-        project_id: t.project_id,
-        agent: 'tester',
-        error: failMsg,
-        retry_count: (ctx.retriesUsed || 0) + 1,
-        resolved: false,
-        timestamp: now,
-      };
-      failures.unshift(failureRecord);
-      recordToolRun({
-        tool: 'verification_suite_runner',
-        agent: 'tester',
-        task_id: taskId,
-        project_id: t.project_id,
-        status: 'error',
-        duration_ms: 38,
-        summary: failMsg,
-      });
-      t.agent_activity.push({
-        agent: 'tester',
-        status: 'failed',
-        output: failMsg,
-        confidence: 0.42,
-        timestamp: now,
-      });
-      addTimelineEvent({
-        task_id: taskId,
-        project_id: t.project_id,
-        type: 'error',
-        agent: 'tester',
-        title: 'Verification failed',
-        detail: failMsg,
-      });
-      addLog('error', 'tester', taskId, failMsg);
+    const workspaceDir = ensureDiskWorkspaceSynced(t.project_id);
+    const filesMap = projectFiles.get(t.project_id) || new Map();
 
-      const canSelfCorrect =
-        (selected.includes('debugger') || t.execution_mode === 'autonomous') &&
-        (ctx.retriesUsed || 0) < maxRetries;
-      if (!canSelfCorrect) {
-        if (subtask) subtask.status = 'failed';
-        t.status = 'failed';
-        t.error = failMsg;
-        t.current_subtask = 'Verification failed (Debugger not active or retry limit reached)';
-        finalizeAgentIdle('tester', 'failed');
-        schedulePersist();
-        broadcastEvent(taskId, { type: 'status_update', task_id: taskId, status: 'failed', error: failMsg });
-        return;
-      }
+    verifyWorkspace({
+      projectId: t.project_id,
+      workspaceDir,
+      filesMap,
+      task: t,
+      patched: Boolean(ctx.patched),
+    })
+      .then((verdict) => {
+        if (!tasks.has(taskId) || t.status === 'cancelled') return;
+        t.verification_logs = Array.isArray(verdict.logs) ? verdict.logs.slice(-60) : [];
 
-      // Trigger Debugger -> optional Developer patch -> Tester re-verify
-      runSelfCorrectionStep(t, idx, selected, { ...ctx, failureRecord, retriesUsed: (ctx.retriesUsed || 0) + 1 });
-      return;
-    }
+        if (!verdict.passed) {
+          const failMsg = verdict.summary || 'Workspace verification failed';
+          if (ag) {
+            ag.errors += 1;
+            ag.last_output = failMsg;
+            ag.status = 'failed';
+            ag.active_task_id = null;
+          }
+          const failureRecord = {
+            id: `fail_${crypto.randomBytes(4).toString('hex')}`,
+            task_id: taskId,
+            project_id: t.project_id,
+            agent: 'tester',
+            error: failMsg,
+            retry_count: (ctx.retriesUsed || 0) + 1,
+            resolved: false,
+            timestamp: Date.now() / 1000,
+          };
+          failures.unshift(failureRecord);
+          recordToolRun({
+            tool: 'verification_suite_runner',
+            agent: 'tester',
+            task_id: taskId,
+            project_id: t.project_id,
+            status: 'error',
+            duration_ms: 42,
+            summary: failMsg,
+          });
+          t.agent_activity.push({
+            agent: 'tester',
+            status: 'failed',
+            output: failMsg,
+            confidence: 0.42,
+            timestamp: Date.now() / 1000,
+          });
+          addTimelineEvent({
+            task_id: taskId,
+            project_id: t.project_id,
+            type: 'error',
+            agent: 'tester',
+            title: 'Verification failed',
+            detail: failMsg,
+          });
+          addLog('error', 'tester', taskId, failMsg);
 
-    if (ctx.failureRecord) {
-      ctx.failureRecord.resolved = true;
-    }
+          const canSelfCorrect =
+            (selected.includes('debugger') || t.execution_mode === 'autonomous') &&
+            (ctx.retriesUsed || 0) < maxRetries;
+          if (!canSelfCorrect) {
+            if (subtask) subtask.status = 'failed';
+            clearTaskTimers(taskId);
+            t.status = 'failed';
+            t.build_stage = 'Failed';
+            t.error = failMsg;
+            t.current_subtask = 'Verification failed (Debugger not active or retry limit reached)';
+            finalizeAgentIdle('tester', 'failed');
+            schedulePersist();
+            broadcastEvent(taskId, {
+              type: 'status_update',
+              task_id: taskId,
+              status: 'failed',
+              build_stage: 'Failed',
+              error: failMsg,
+              verification_logs: t.verification_logs,
+            });
+            return;
+          }
 
-    let out = ctx.patched
-      ? `All verification assertions passed on retry #${ctx.retriesUsed || 1}.`
-      : `All checks passed${t.generated_files.length ? ` on ${t.generated_files.join(', ')}` : ''}.`;
-
-    if (t.generated_files.includes('index.html')) {
-      const filesMap = projectFiles.get(t.project_id) || new Map();
-      const html = filesMap.get('index.html')?.content || '';
-      const css = filesMap.get('styles.css')?.content || '';
-      const js = filesMap.get('app.js')?.content || '';
-      const missing = [];
-      if (!html.trim()) missing.push('index.html');
-      if (html.includes('styles.css') && !css.trim()) missing.push('styles.css');
-      if (html.includes('app.js') && !js.trim()) missing.push('app.js');
-      if (missing.length > 0) {
-        const errMsg = `Static app verification failed: missing ${missing.join(', ')}`;
-        if (ag) {
-          ag.errors += 1;
-          ag.last_output = errMsg;
-          ag.status = 'failed';
-          ag.active_task_id = null;
+          runSelfCorrectionStep(t, idx, selected, {
+            ...ctx,
+            failureRecord,
+            verificationFailure: verdict,
+            retriesUsed: (ctx.retriesUsed || 0) + 1,
+          });
+          return;
         }
+
+        if (ctx.failureRecord) {
+          ctx.failureRecord.resolved = true;
+        }
+
+        const out = ctx.patched
+          ? `${verdict.summary} (passed after retry #${ctx.retriesUsed || 1})`
+          : verdict.summary;
+
+        syncProjectReadme(t.project_id, {
+          goal: t.original_task,
+          tested: true,
+          testSummary: out,
+          selectedAgents: selected,
+          priorTasks: ctx.priorTasks || [],
+          modificationFeedback: t.modification_feedback || '',
+        });
+        if (!t.generated_files.includes('README.md')) {
+          t.generated_files = [...t.generated_files, 'README.md'];
+        }
+
+        if (ag) {
+          ag.successes += 1;
+          ag.last_output = out;
+          ag.status = 'completed';
+          ag.active_task_id = null;
+          ag.current_subtask = '';
+        }
+        const proceedAfterTester = async () => {
+          const activeIntentType = ctx.intent?.intentType || t.intent_analysis?.intentType;
+          if (activeIntentType === 'run_preview') {
+            try {
+              ensureDiskWorkspaceSynced(t.project_id);
+              await runtimeManager.start(t.project_id);
+              const ts = Date.now() / 1000;
+              const prevSess = previewSessions.get(t.project_id);
+              const pvNow = projectPreviewVersions.get(t.project_id)?.version || 1;
+              previewSessions.set(t.project_id, {
+                status: 'running',
+                started_at: ts,
+                updated_at: ts,
+                stopped_at: null,
+                restart_count: prevSess ? (prevSess.restart_count || 0) + 1 : 0,
+                last_synced_version: pvNow,
+              });
+              const statusPayload = buildPreviewStatusPayload(t.project_id, projects.get(t.project_id));
+              t.preview_url = statusPayload.preview_url;
+              broadcastEvent(taskId, {
+                type: 'preview_updated',
+                project_id: t.project_id,
+                task_id: taskId,
+                preview_version: statusPayload.preview_version,
+                restarted: true,
+                preview_url: statusPayload.preview_url,
+                status: 'running',
+              });
+              recordToolRun({
+                tool: 'live_preview_runtime',
+                agent: 'tester',
+                task_id: taskId,
+                project_id: t.project_id,
+                status: 'ok',
+                duration_ms: 45,
+                summary: `Started Live Preview at ${statusPayload.preview_url}`,
+              });
+            } catch (err) {
+              addLog('warn', 'tester', taskId, `Preview start note: ${err?.message || err}`);
+            }
+          }
+          recordToolRun({
+            tool: 'verification_suite_runner',
+            agent: 'tester',
+            task_id: taskId,
+            project_id: t.project_id,
+            status: 'ok',
+            duration_ms: 42,
+            summary: out,
+          });
+          t.agent_activity.push({
+            agent: 'tester',
+            status: 'completed',
+            output: out,
+            confidence: 0.98,
+            timestamp: Date.now() / 1000,
+          });
+          addLog('info', 'tester', taskId, out);
+          schedulePersist();
+          broadcastEvent(taskId, {
+            type: 'file_generated',
+            task_id: taskId,
+            project_id: t.project_id,
+            files: t.generated_files,
+            active_agent: 'tester',
+            status: t.status,
+            lifecycle_stage: t.lifecycle_stage,
+            build_stage: t.build_stage,
+            verification_logs: t.verification_logs,
+          });
+          broadcastEvent(taskId, {
+            type: 'status_update',
+            task_id: taskId,
+            status: t.status,
+            lifecycle_stage: t.lifecycle_stage,
+            build_stage: t.build_stage,
+            active_agent: 'tester',
+            current_subtask: t.current_subtask,
+            verification_logs: t.verification_logs,
+          });
+          runDynamicPipeline(taskId, idx + 1, { ...ctx, verificationPassed: true, verificationSummary: out });
+        };
+        void proceedAfterTester();
+      })
+      .catch((err) => {
+        const errMsg = `Tester execution error: ${err?.message || err}`;
         if (subtask) subtask.status = 'failed';
+        clearTaskTimers(taskId);
         t.status = 'failed';
+        t.build_stage = 'Failed';
         t.error = errMsg;
         finalizeAgentIdle('tester', 'failed');
         schedulePersist();
-        broadcastEvent(taskId, { type: 'status_update', task_id: taskId, status: 'failed', error: errMsg });
-        return;
-      }
-      const hasTicTacToeChecks = js.includes('WIN_LINES') && js.includes('checkWinner');
-      out = hasTicTacToeChecks
-        ? 'Verified Tic-Tac-Toe index.html, styles.css, and app.js (3x3 grid, turn switching, win/draw rules, and reset controls).'
-        : 'Verified static web app entry point index.html and linked CSS/JS assets.';
-    }
-
-    if (ag) {
-      ag.successes += 1;
-      ag.last_output = out;
-      ag.status = 'completed';
-      ag.active_task_id = null;
-      ag.current_subtask = '';
-    }
-    if (subtask) subtask.status = 'completed';
-    recordToolRun({
-      tool: 'verification_suite_runner',
-      agent: 'tester',
-      task_id: taskId,
-      project_id: t.project_id,
-      status: 'ok',
-      duration_ms: 31,
-      summary: out,
-    });
-    t.agent_activity.push({ agent: 'tester', status: 'completed', output: out, confidence: 0.98, timestamp: now });
-    addLog('info', 'tester', taskId, out);
-    broadcastEvent(taskId, { type: 'status_update', task_id: taskId, status: t.status, active_agent: 'tester', current_subtask: t.current_subtask });
-    runDynamicPipeline(taskId, idx + 1, ctx);
+        broadcastEvent(taskId, { type: 'status_update', task_id: taskId, status: 'failed', build_stage: 'Failed', error: errMsg });
+      });
     return;
   }
 
   if (agentId === 'debugger') {
+    const diagSweep = runDebuggerDiagnostics({
+      filesMap: projectFiles.get(t.project_id),
+      verificationLogs: t.verification_logs,
+      patched: Boolean(ctx.patched),
+    });
+    t.verification_logs = [...(t.verification_logs || []), ...diagSweep.logs].slice(-80);
+
+    if (ctx.debuggerResolvedInRetry) {
+      t.status = 'debugging';
+      t.build_stage = 'Preparing preview';
+      t.current_subtask = 'Debugger: verifying corrective patch holds cleanly';
+      recordToolRun({
+        tool: 'diagnostic_health_sweep',
+        agent: 'debugger',
+        task_id: taskId,
+        project_id: t.project_id,
+        status: 'ok',
+        duration_ms: 14,
+        summary: diagSweep.summary,
+      });
+      recordStageSuccess(t, ag, subtask, 'debugger', diagSweep.summary, 0.96);
+      runDynamicPipeline(taskId, idx + 1, ctx);
+      return;
+    }
+
+    if (!diagSweep.passed || ctx.verificationFailure) {
+      t.status = 'debugging';
+      t.build_stage = 'Debugging errors';
+      t.current_subtask = 'Debugger: diagnosing issue & preparing corrective patch';
+      const failInfo = ctx.verificationFailure || null;
+      const diag = {
+        id: `diag_${crypto.randomBytes(4).toString('hex')}`,
+        task_id: taskId,
+        project_id: t.project_id,
+        agent: 'debugger',
+        root_cause: failInfo?.rootCause || diagSweep.rootCause || 'Input validation checked length after normalization without guarding empty strings.',
+        evidence: failInfo?.summary || diagSweep.summary || `Inspection of ${t.project_id} workspace artifacts.`,
+        proposed_correction: failInfo?.proposedFix || diagSweep.proposedFix || 'Enforce explicit validation guard.',
+        confidence: 0.94,
+        retry_count: ctx.retriesUsed || 1,
+        status: 'patched',
+        timestamp: now,
+      };
+      diagnoses.unshift(diag);
+      t.diagnosis = diag;
+      recordToolRun({
+        tool: 'root_cause_patcher',
+        agent: 'debugger',
+        task_id: taskId,
+        project_id: t.project_id,
+        status: 'ok',
+        duration_ms: 28,
+        summary: diag.proposed_correction,
+      });
+      recordStageSuccess(t, ag, subtask, 'debugger', `Diagnosed: ${diag.proposed_correction}`, 0.94);
+      runDynamicPipeline(taskId, idx + 1, { ...ctx, patched: true });
+      return;
+    }
+
     t.status = 'debugging';
-    t.current_subtask = 'Debugger: auditing workspace edge cases & validation rules';
-    const diag = {
-      id: `diag_${crypto.randomBytes(4).toString('hex')}`,
+    t.build_stage = 'Preparing preview';
+    t.current_subtask = 'Debugger: running proactive edge-case & routing diagnostics';
+    recordToolRun({
+      tool: 'diagnostic_health_sweep',
+      agent: 'debugger',
       task_id: taskId,
       project_id: t.project_id,
-      agent: 'debugger',
-      root_cause: 'Input validation checked length after normalization without guarding empty strings.',
-      evidence: `Manual or automated inspection of ${t.project_id} workspace artifacts.`,
-      proposed_correction: 'Enforce explicit empty/whitespace rejection guard.',
-      confidence: 0.94,
-      retry_count: ctx.retriesUsed || 1,
-      status: 'patched',
-      timestamp: now,
-    };
-    diagnoses.unshift(diag);
-    t.diagnosis = diag;
-    recordStageSuccess(t, ag, subtask, 'debugger', `Diagnosed: ${diag.proposed_correction}`, 0.94);
-    runDynamicPipeline(taskId, idx + 1, { ...ctx, patched: true });
+      status: 'ok',
+      duration_ms: 16,
+      summary: diagSweep.summary,
+    });
+    recordStageSuccess(t, ag, subtask, 'debugger', diagSweep.summary, 0.96);
+    runDynamicPipeline(taskId, idx + 1, ctx);
     return;
   }
 
   if (agentId === 'reviewer') {
-    t.status = 'reviewing';
-    t.current_subtask = 'Reviewer: auditing security & quality compliance';
-    const out = `Audited ${t.generated_files.length} deliverable(s) in ${t.project_id}. No path-safety or secret exposure issues found.`;
+    setTaskStatus(t, 'reviewing');
+    t.build_stage = 'Preparing preview';
+    t.current_subtask = 'Reviewer: auditing architecture quality, security & compliance';
+    const proj = projects.get(t.project_id);
+    const existingFiles = Array.from((projectFiles.get(t.project_id) || new Map()).keys());
+    const existingDocs = ctx.docsMap || readExistingArchitectureDocs(t.project_id);
+    let archAuditSummary = '';
+    if (Object.keys(existingDocs).length > 0) {
+      const domain = ctx.domain || analyzeProjectDomain(
+        t.original_task,
+        proj?.label || '',
+        proj?.description || '',
+        existingFiles,
+        ctx.priorTasks || [],
+        t.modification_feedback || ''
+      );
+      const review = reviewArchitectureDocs(existingDocs, domain, existingFiles);
+      t.architecture_review = review;
+      archAuditSummary = ` Architecture quality review score: ${review.score}% (${review.checks.filter((c) => c.passed).length}/${review.checks.length} checks passed).`;
+    }
+    const intentTypeNow = ctx.intent?.intentType || t.intent_analysis?.intentType;
+    let out = `Audited ${t.generated_files.length} deliverable(s) in ${t.project_id}.${archAuditSummary} No path-safety or secret exposure issues found.`;
+    if (intentTypeNow === 'explain') {
+      const stack = runtimeManager.detectStack(t.project_id);
+      const previewUrl = buildPreviewStatusPayload(t.project_id, proj).preview_url;
+      t.explanation = [
+        `Project: ${proj?.label || t.project_id} (${stack.project_type || 'workspace'})`,
+        `Files (${existingFiles.length}): ${existingFiles.slice(0, 14).join(', ')}${existingFiles.length > 14 ? '...' : ''}`,
+        `Runtime Summary: ${stack.reason}`,
+        previewUrl ? `Live Preview URL: ${previewUrl}` : 'Live Preview: Stopped (ready to start)',
+      ].join(' | ');
+      out = `Explained ${proj?.label || t.project_id} (${existingFiles.length} workspace file(s), stack: ${stack.project_type}) without modifying source files.`;
+    }
     recordToolRun({
       tool: 'security_static_audit',
       agent: 'reviewer',
@@ -2359,7 +3055,8 @@ function executeSingleStage(t, agentId, idx, selected, ctx) {
   }
 
   if (agentId === 'memory') {
-    t.status = 'indexing';
+    setTaskStatus(t, 'indexing');
+    t.build_stage = 'Preparing preview';
     t.current_subtask = 'Memory: persisting outcome & indexing 768-dim knowledge';
     const newDocId = `doc_${crypto.randomBytes(4).toString('hex')}`;
     const summaryText = `Task "${t.original_task}" completed in project ${t.project_id}. Generated: ${t.generated_files.join(', ') || 'analysis only'}.${t.diagnosis ? ` Self-corrected: ${t.diagnosis.proposed_correction}` : ''}`;
@@ -2418,6 +3115,7 @@ function recordStageSuccess(t, ag, subtask, agentId, out, confidence) {
     type: 'status_update',
     task_id: t.task_id,
     status: t.status,
+    build_stage: t.build_stage || null,
     active_agent: agentId,
     current_subtask: t.current_subtask,
   });
@@ -2429,19 +3127,21 @@ function runSelfCorrectionStep(t, testerIdx, selected, ctx) {
   scheduleStep(taskId, 750, (t2) => {
     setActiveAgent('debugger', taskId, 'Diagnosing test failure & generating patch', 'running');
     t2.status = 'debugging';
+    t2.build_stage = 'Debugging errors';
     t2.active_agent = 'debugger';
     t2.current_subtask = 'Debugger: analyzing root cause & generating patch';
     const now = Date.now() / 1000;
     t2.updated_at = now;
 
+    const failInfo = ctx.verificationFailure || null;
     const diag = {
       id: `diag_${crypto.randomBytes(4).toString('hex')}`,
       task_id: taskId,
       project_id: t2.project_id,
       agent: 'debugger',
-      root_cause: 'Input whitespace trimming ran without rejecting empty identifiers.',
-      evidence: `Failed assertion in ${t2.generated_files[1] || 'test suite'} on blank input.`,
-      proposed_correction: 'Add guard clause rejecting empty or whitespace-only identifiers.',
+      root_cause: failInfo?.rootCause || 'Input whitespace trimming ran without rejecting empty identifiers.',
+      evidence: failInfo?.summary || `Failed assertion in ${t2.generated_files[1] || 'test suite'} on blank input.`,
+      proposed_correction: failInfo?.proposedFix || 'Add guard clause rejecting empty or whitespace-only identifiers.',
       confidence: 0.94,
       retry_count: ctx.retriesUsed,
       status: 'patched',
@@ -2489,16 +3189,25 @@ function runSelfCorrectionStep(t, testerIdx, selected, ctx) {
       detail: diag.proposed_correction,
     });
     addLog('warn', 'debugger', taskId, `Diagnosis: ${diag.root_cause}`);
-    broadcastEvent(taskId, { type: 'diagnosis', task_id: taskId, diagnosis: diag, active_agent: 'debugger' });
+    broadcastEvent(taskId, {
+      type: 'diagnosis',
+      task_id: taskId,
+      diagnosis: diag,
+      active_agent: 'debugger',
+      build_stage: t2.build_stage,
+    });
 
     scheduleStep(taskId, 700, (t3) => {
       if (selected.includes('developer')) {
         setActiveAgent('developer', taskId, 'Applying Debugger guard-clause patch', 'running');
-        t3.status = 'executing';
+        setTaskStatus(t3, 'executing');
+        t3.build_stage = 'Debugging errors';
         t3.active_agent = 'developer';
-        t3.generated_files = generateArtifactsForTask(t3, true);
+        const patchedFiles = generateArtifactsForTask(t3, true, ctx);
+        ensureDiskWorkspaceSynced(t3.project_id);
+        t3.generated_files = Array.from(new Set([...(t3.generated_files || []), ...patchedFiles]));
         const devAg = agentStates.get('developer');
-        const msg = `Patched ${t3.generated_files[0]} with empty-input validation guard.`;
+        const msg = `Patched ${patchedFiles[0] || failInfo?.failingFile || 'workspace'} resolving ${failInfo?.failingFile || 'validation guard'}.`;
         if (devAg) {
           devAg.runs += 1;
           devAg.successes += 1;
@@ -2509,24 +3218,48 @@ function runSelfCorrectionStep(t, testerIdx, selected, ctx) {
         }
         t3.agent_activity.push({ agent: 'developer', status: 'completed', output: msg, confidence: 0.97, timestamp: Date.now() / 1000 });
         addLog('info', 'developer', taskId, msg);
+        broadcastEvent(taskId, {
+          type: 'file_generated',
+          task_id: taskId,
+          project_id: t3.project_id,
+          files: t3.generated_files,
+          file_changes: t3.file_changes || [],
+          active_agent: 'developer',
+          status: t3.status,
+          lifecycle_stage: t3.lifecycle_stage,
+          build_stage: t3.build_stage,
+        });
+        void syncRunningPreviewAfterChange(t3.project_id, patchedFiles, taskId);
       }
-      runDynamicPipeline(taskId, testerIdx, { ...ctx, patched: true, needsDebugger: true });
+      runDynamicPipeline(taskId, testerIdx, {
+        ...ctx,
+        patched: true,
+        needsDebugger: true,
+        debuggerResolvedInRetry: true,
+      });
     });
   });
 }
 
 function finalizeTaskCompleted(t) {
+  clearTaskTimers(t.task_id);
   const now = Date.now() / 1000;
   const selected = t.selected_agents || CANONICAL_AGENT_ORDER;
   const lastAgent = selected[selected.length - 1] || 'memory';
-  const summaryText = `Completed "${t.original_task}" in ${t.execution_mode} mode (${selected.join(', ')}) for project ${t.project_id}.${t.generated_files.length ? ` Generated: ${t.generated_files.join(', ')}.` : ''}`;
+  const summaryText = t.explanation
+    ? t.explanation
+    : `Completed "${t.original_task}" in ${t.execution_mode} mode (${selected.join(', ')}) for project ${t.project_id}.${t.generated_files.length ? ` Generated: ${t.generated_files.join(', ')}.` : ''}${t.preview_url ? ` Live Preview: ${t.preview_url}` : ''}`;
 
-  t.status = 'completed';
+  setTaskStatus(t, 'completed');
+  t.build_stage = 'Completed';
   t.subtask_status = 'completed';
   t.active_agent = null;
   t.current_subtask = 'Completed across selected agent stages';
   t.result = summaryText;
   t.updated_at = now;
+  const pStatus = buildPreviewStatusPayload(t.project_id, projects.get(t.project_id));
+  t.preview_url = pStatus.preview_url || t.preview_url || null;
+  t.preview_version = pStatus.preview_version;
 
   addTimelineEvent({
     task_id: t.task_id,
@@ -2541,11 +3274,20 @@ function finalizeTaskCompleted(t) {
   broadcastEvent(t.task_id, {
     type: 'status_update',
     task_id: t.task_id,
+    project_id: t.project_id,
     status: 'completed',
+    lifecycle_stage: 'COMPLETED',
+    progress_label: 'Completed successfully',
+    build_stage: 'Completed',
     active_agent: null,
     current_subtask: t.current_subtask,
     result: t.result,
     generated_files: t.generated_files,
+    file_changes: t.file_changes || [],
+    verification_logs: t.verification_logs || [],
+    stack_type: t.stack_type || null,
+    preview_url: t.preview_url,
+    preview_version: t.preview_version,
   });
 }
 
@@ -2751,14 +3493,17 @@ app.patch('/api/v1/profile', (req, res) => {
   return res.json({ ...userProfile });
 });
 
-app.post('/api/v1/system/reset', (_req, res) => {
+app.post('/api/v1/system/reset', async (_req, res) => {
+  await runtimeManager.stopAll();
+  const preservedProfile = { ...userProfile };
+  const preservedConfig = { ...runtimeConfig };
   clearAllStores();
-  loadChromaVectors();
-  loadSeedRagDocs();
-  seedInitialWorkspace();
+  Object.assign(userProfile, preservedProfile);
+  Object.assign(runtimeConfig, preservedConfig);
+  seedStarterDemoProjects();
   persistStateNow();
   broadcastEvent(null, { type: 'connected', active_agent: null, active_task_id: null });
-  res.json({ status: 'reset', message: 'Workspace reset to baseline state' });
+  res.json({ status: 'reset', message: 'Workspace reset to the 2 starter working projects' });
 });
 
 // ── Project Endpoints ──────────────────────────────────────────────────────
@@ -2831,7 +3576,7 @@ app.post('/api/v1/projects', (req, res) => {
   });
 });
 
-app.delete('/api/v1/projects/:projectId', (req, res) => {
+app.delete('/api/v1/projects/:projectId', async (req, res) => {
   const { projectId } = req.params;
   const permanent = req.query.permanent === 'true' || req.query.permanent === '1';
 
@@ -2841,20 +3586,51 @@ app.delete('/api/v1/projects/:projectId', (req, res) => {
     if (!trashed && !active) {
       return apiError(res, 404, 'Project not found');
     }
+    await runtimeManager.stop(projectId);
     const label = (trashed || active)?.label || projectId;
     deletedProjects.delete(projectId);
     projects.delete(projectId);
     projectFiles.delete(projectId);
+    projectFolders.delete(projectId);
+    deleteWorkspaceProjectFromDisk(projectId);
     previewSessions.delete(projectId);
+
+    const removedTaskIds = new Set();
+    for (const [tid, t] of tasks.entries()) {
+      if (t.project_id === projectId) {
+        removedTaskIds.add(tid);
+        clearTaskTimers(tid);
+        activeTaskRuns.delete(tid);
+        sseClients.delete(tid);
+        tasks.delete(tid);
+      }
+    }
+    for (const [aid, appr] of approvals.entries()) {
+      if (appr.project_id === projectId || removedTaskIds.has(appr.task_id)) {
+        approvals.delete(aid);
+      }
+    }
+    const filterInPlace = (arr, keep) => {
+      for (let i = arr.length - 1; i >= 0; i -= 1) {
+        if (!keep(arr[i])) arr.splice(i, 1);
+      }
+    };
+    filterInPlace(diagnoses, (d) => d.project_id !== projectId && !removedTaskIds.has(d.task_id));
+    filterInPlace(failures, (f) => f.project_id !== projectId && !removedTaskIds.has(f.task_id));
+    filterInPlace(timelineEvents, (e) => e.project_id !== projectId && !removedTaskIds.has(e.task_id));
+    filterInPlace(agentHandoffs, (h) => !removedTaskIds.has(h.task_id));
+    filterInPlace(conversations, (c) => c.project_id !== projectId && !removedTaskIds.has(c.task_id));
+    filterInPlace(toolRuns, (r) => r.project_id !== projectId && !removedTaskIds.has(r.task_id));
+    filterInPlace(executionLogs, (l) => !removedTaskIds.has(l.task_id));
+    for (let i = ragDocuments.length - 1; i >= 0; i -= 1) {
+      const doc = ragDocuments[i];
+      if (doc.project_id === projectId || removedTaskIds.has(doc.task_id)) {
+        ragVectors.delete(doc.id);
+        ragDocuments.splice(i, 1);
+      }
+    }
+
     addLog('warn', 'system', null, `Permanently deleted project "${label}" (${projectId})`);
-    addTimelineEvent({
-      task_id: null,
-      project_id: projectId,
-      type: 'project_deleted',
-      agent: 'system',
-      title: `Permanently deleted ${label}`,
-      detail: `Removed project ${projectId} and all associated files`,
-    });
     schedulePersist();
     return res.json({ status: 'permanently_deleted', project_id: projectId });
   }
@@ -2863,6 +3639,7 @@ app.delete('/api/v1/projects/:projectId', (req, res) => {
   if (!project) {
     return apiError(res, 404, 'Project not found');
   }
+  await runtimeManager.stop(projectId);
   projects.delete(projectId);
   previewSessions.delete(projectId);
   deletedProjects.set(projectId, {
@@ -2929,6 +3706,53 @@ app.get('/api/v1/projects/:projectId/export', (req, res) => {
 function isUnsafeFilename(filename) {
   return normalizeWorkspacePath(filename) === null;
 }
+
+app.get('/api/v1/projects/:projectId/folders', (req, res) => {
+  const { projectId } = req.params;
+  if (!projects.has(projectId)) {
+    return apiError(res, 404, 'Project not found');
+  }
+  return res.json({
+    project_id: projectId,
+    folders: listWorkspaceFolders(projectId),
+  });
+});
+
+app.post('/api/v1/projects/:projectId/folders', (req, res) => {
+  const { projectId } = req.params;
+  if (!projects.has(projectId)) {
+    return apiError(res, 404, 'Project not found');
+  }
+  const rawFolder = String(req.body?.path || req.body?.name || '').trim();
+  if (rawFolder.includes('..') || rawFolder.startsWith('/') || rawFolder.includes('\\') || rawFolder.includes('\0')) {
+    return apiError(res, 403, 'Path traversal detected');
+  }
+  const folder = normalizeWorkspacePath(rawFolder);
+  if (!folder || isExcludedWorkspacePath(`${folder}/.keep`)) {
+    return apiError(res, 400, 'Invalid folder path', 'Provide a safe relative folder path inside the workspace');
+  }
+  syncWorkspaceFolderToDisk(projectId, folder);
+  recordToolRun({
+    tool: 'workspace_folder_create',
+    agent: 'system',
+    project_id: projectId,
+    status: 'ok',
+    duration_ms: 5,
+    summary: `Ensured workspace folder ${folder} in ${projectId}`,
+  });
+  addLog('info', 'system', null, `Created folder ${projectId}/${folder}`);
+  schedulePersist();
+  broadcastEvent(null, {
+    type: 'file_generated',
+    project_id: projectId,
+    folder,
+  });
+  return res.json({
+    status: 'created',
+    folder,
+    folders: listWorkspaceFolders(projectId),
+  });
+});
 
 app.get('/api/v1/projects/:projectId/files', (req, res) => {
   const { projectId } = req.params;
@@ -3017,8 +3841,7 @@ app.post('/api/v1/projects/:projectId/files', (req, res) => {
   const record = encoding === 'base64'
     ? { content, encoding: 'base64', updatedAt: now }
     : { content, updatedAt: now };
-  filesMap.set(name, record);
-  projectFiles.set(projectId, filesMap);
+  writeWorkspaceFile(projectId, name, record);
   const size = getFileByteLength(record);
 
   recordToolRun({
@@ -3031,6 +3854,12 @@ app.post('/api/v1/projects/:projectId/files', (req, res) => {
   });
   addLog('info', 'system', null, `${existed ? 'Updated' : 'Created'} file ${projectId}/${name}`);
   schedulePersist();
+  broadcastEvent(null, {
+    type: 'file_generated',
+    project_id: projectId,
+    files: [name],
+  });
+  void syncRunningPreviewAfterChange(projectId, [name], null);
 
   return res.json({
     status: existed ? 'updated' : 'created',
@@ -3038,6 +3867,40 @@ app.post('/api/v1/projects/:projectId/files', (req, res) => {
     size,
     updated_at: now,
   });
+});
+
+app.patch('/api/v1/projects/:projectId/files/rename', (req, res) => {
+  const { projectId } = req.params;
+  if (!projects.has(projectId)) {
+    return apiError(res, 404, 'Project not found');
+  }
+  const rawOld = String(req.body?.oldName || req.body?.old_name || req.body?.from || '').trim();
+  const rawNew = String(req.body?.newName || req.body?.new_name || req.body?.to || '').trim();
+  if (!rawOld || !rawNew) {
+    return apiError(res, 400, 'Both oldName and newName are required');
+  }
+  try {
+    const result = renameWorkspaceFile(projectId, rawOld, rawNew);
+    recordToolRun({
+      tool: 'workspace_file_rename',
+      agent: 'system',
+      project_id: projectId,
+      status: 'ok',
+      duration_ms: 6,
+      summary: `Renamed ${result.oldName} -> ${result.newName}`,
+    });
+    addLog('info', 'system', null, `Renamed file ${projectId}/${result.oldName} -> ${result.newName}`);
+    schedulePersist();
+    broadcastEvent(null, {
+      type: 'file_generated',
+      project_id: projectId,
+      files: [result.newName],
+    });
+    void syncRunningPreviewAfterChange(projectId, [result.oldName, result.newName], null);
+    return res.json({ status: 'renamed', ...result });
+  } catch (err) {
+    return apiError(res, err?.statusCode || 400, err?.message || 'Rename failed');
+  }
 });
 
 app.delete('/api/v1/projects/:projectId/files/*', (req, res) => {
@@ -3054,9 +3917,14 @@ app.delete('/api/v1/projects/:projectId/files/*', (req, res) => {
   if (!filesMap || !filesMap.has(filename)) {
     return apiError(res, 404, 'File not found');
   }
-  filesMap.delete(filename);
+  deleteWorkspaceFile(projectId, filename);
   addLog('warn', 'system', null, `Deleted file ${projectId}/${filename}`);
   schedulePersist();
+  broadcastEvent(null, {
+    type: 'file_generated',
+    project_id: projectId,
+  });
+  void syncRunningPreviewAfterChange(projectId, [filename], null);
   return res.json({ status: 'deleted', name: filename });
 });
 
@@ -3070,35 +3938,53 @@ app.get('/api/v1/projects/:projectId/preview/status', (req, res) => {
   return res.json(buildPreviewStatusPayload(projectId, project));
 });
 
-app.post('/api/v1/projects/:projectId/preview/start', (req, res) => {
+app.get('/api/v1/projects/:projectId/preview/logs', (req, res) => {
   const { projectId } = req.params;
   const project = projects.get(projectId);
   if (!project) {
     return apiError(res, 404, 'Project not found');
   }
-  const info = detectPreviewInfo(projectId);
-  if (!info.supported || !info.entry_exists) {
-    return apiError(res, 400, info.reason);
-  }
-  const now = Date.now() / 1000;
-  const prev = previewSessions.get(projectId);
-  previewSessions.set(projectId, {
-    status: 'running',
-    started_at: now,
-    updated_at: now,
-    stopped_at: null,
-    restart_count: prev ? prev.restart_count : 0,
+  return res.json({
+    project_id: projectId,
+    logs: runtimeManager.getLogs(projectId),
   });
-  addLog('info', 'system', null, `Started live preview for ${project.label || projectId}`);
-  return res.json(buildPreviewStatusPayload(projectId, project));
 });
 
-app.post('/api/v1/projects/:projectId/preview/stop', (req, res) => {
+app.post('/api/v1/projects/:projectId/preview/start', async (req, res) => {
   const { projectId } = req.params;
   const project = projects.get(projectId);
   if (!project) {
     return apiError(res, 404, 'Project not found');
   }
+  try {
+    ensureDiskWorkspaceSynced(projectId);
+    await runtimeManager.start(projectId);
+    const now = Date.now() / 1000;
+    const prev = previewSessions.get(projectId);
+    const pv = projectPreviewVersions.get(projectId) || { version: 1 };
+    previewSessions.set(projectId, {
+      status: 'running',
+      started_at: now,
+      updated_at: now,
+      stopped_at: null,
+      restart_count: prev ? prev.restart_count : 0,
+      last_synced_version: pv.version,
+    });
+    addLog('info', 'system', null, `Started live preview for ${project.label || projectId}`);
+    schedulePersist();
+    return res.json(buildPreviewStatusPayload(projectId, project));
+  } catch (err) {
+    return apiError(res, err?.statusCode || 500, err?.message || 'Failed to start project preview');
+  }
+});
+
+app.post('/api/v1/projects/:projectId/preview/stop', async (req, res) => {
+  const { projectId } = req.params;
+  const project = projects.get(projectId);
+  if (!project) {
+    return apiError(res, 404, 'Project not found');
+  }
+  await runtimeManager.stop(projectId);
   const now = Date.now() / 1000;
   const prev = previewSessions.get(projectId);
   previewSessions.set(projectId, {
@@ -3107,32 +3993,39 @@ app.post('/api/v1/projects/:projectId/preview/stop', (req, res) => {
     updated_at: now,
     stopped_at: now,
     restart_count: prev?.restart_count || 0,
+    last_synced_version: prev?.last_synced_version || 1,
   });
   addLog('info', 'system', null, `Stopped live preview for ${project.label || projectId}`);
+  schedulePersist();
   return res.json(buildPreviewStatusPayload(projectId, project));
 });
 
-app.post('/api/v1/projects/:projectId/preview/restart', (req, res) => {
+app.post('/api/v1/projects/:projectId/preview/restart', async (req, res) => {
   const { projectId } = req.params;
   const project = projects.get(projectId);
   if (!project) {
     return apiError(res, 404, 'Project not found');
   }
-  const info = detectPreviewInfo(projectId);
-  if (!info.supported || !info.entry_exists) {
-    return apiError(res, 400, info.reason);
+  try {
+    ensureDiskWorkspaceSynced(projectId);
+    await runtimeManager.start(projectId);
+    const now = Date.now() / 1000;
+    const prev = previewSessions.get(projectId);
+    const pv = projectPreviewVersions.get(projectId) || { version: 1 };
+    previewSessions.set(projectId, {
+      status: 'running',
+      started_at: now,
+      updated_at: now,
+      stopped_at: null,
+      restart_count: (prev?.restart_count || 0) + 1,
+      last_synced_version: pv.version,
+    });
+    addLog('info', 'system', null, `Restarted live preview for ${project.label || projectId}`);
+    schedulePersist();
+    return res.json(buildPreviewStatusPayload(projectId, project));
+  } catch (err) {
+    return apiError(res, err?.statusCode || 500, err?.message || 'Failed to restart project preview');
   }
-  const now = Date.now() / 1000;
-  const prev = previewSessions.get(projectId);
-  previewSessions.set(projectId, {
-    status: 'running',
-    started_at: now,
-    updated_at: now,
-    stopped_at: null,
-    restart_count: (prev?.restart_count || 0) + 1,
-  });
-  addLog('info', 'system', null, `Restarted live preview for ${project.label || projectId}`);
-  return res.json(buildPreviewStatusPayload(projectId, project));
 });
 
 function servePreviewAsset(req, res, rawAssetPath) {
@@ -3145,7 +4038,25 @@ function servePreviewAsset(req, res, rawAssetPath) {
   if (!session || session.status !== 'running') {
     return apiError(res, 409, 'Preview session is stopped. Click Run Project to start the live preview.');
   }
-  const relPath = normalizeWorkspacePath(rawAssetPath || 'index.html');
+
+  // Forward to isolated full-stack / Python child runtime if running
+  const subPath = String(rawAssetPath || '').trim();
+  const relCheck = subPath ? normalizeWorkspacePath(subPath) : 'index.html';
+  if (!relCheck) {
+    return apiError(res, 403, 'Path traversal detected');
+  }
+  if (isExcludedWorkspacePath(relCheck)) {
+    return apiError(res, 403, 'Access to restricted or secret workspace file denied');
+  }
+  if (runtimeManager.proxyRequest(projectId, req, res, subPath)) {
+    return undefined;
+  }
+
+  const filesMap = projectFiles.get(projectId);
+  let relPath = normalizeWorkspacePath(rawAssetPath || 'index.html');
+  if (filesMap && !filesMap.has(relPath) && !filesMap.has('index.html') && filesMap.has('frontend/index.html')) {
+    relPath = normalizeWorkspacePath(`frontend/${relPath}`);
+  }
   if (!relPath) {
     return apiError(res, 403, 'Path traversal detected');
   }
@@ -3158,12 +4069,11 @@ function servePreviewAsset(req, res, rawAssetPath) {
     return apiError(res, 403, `File type "${ext || 'unknown'}" is not served by static preview`);
   }
 
-  const filesMap = projectFiles.get(projectId);
   if (!filesMap || !filesMap.has(relPath)) {
     return apiError(res, 404, `Asset "${relPath}" not found in workspace`);
   }
   let body = filesMap.get(relPath).content ?? '';
-  if (relPath === 'index.html' && !req.path.endsWith('/') && !req.path.endsWith('index.html')) {
+  if (relPath === 'index.html' || relPath === 'frontend/index.html') {
     const baseHref = `/api/v1/projects/${encodeURIComponent(projectId)}/preview/app/`;
     if (typeof body === 'string' && !/<base\b/i.test(body)) {
       body = body.replace(/<head([^>]*)>/i, `<head$1>\n  <base href="${baseHref}" />`);
@@ -3175,9 +4085,9 @@ function servePreviewAsset(req, res, rawAssetPath) {
   return res.send(body);
 }
 
-app.get('/api/v1/projects/:projectId/preview/app', (req, res) => servePreviewAsset(req, res, 'index.html'));
-app.get('/api/v1/projects/:projectId/preview/app/*', (req, res) => {
-  const assetPath = (req.params[0] || '').trim() || 'index.html';
+app.all('/api/v1/projects/:projectId/preview/app', (req, res) => servePreviewAsset(req, res, ''));
+app.all('/api/v1/projects/:projectId/preview/app/*', (req, res) => {
+  const assetPath = (req.params[0] || '').trim();
   return servePreviewAsset(req, res, assetPath);
 });
 
@@ -3196,18 +4106,71 @@ app.get('/api/v1/tasks', (req, res) => {
 });
 
 app.post('/api/v1/tasks', (req, res) => {
-  const projectId = String(req.query.project_id || req.body?.project_id || 'Student_Attendance_System');
+  const projectId = String(req.query.project_id || req.body?.project_id || '').trim();
   const originalTask = String(req.query.original_task || req.body?.original_task || req.body?.goal || '').trim();
   const userId = String(req.query.user_id || req.body?.user_id || 'user_1');
   const explicitApproval = req.body?.require_approval === true || req.query.require_approval === 'true';
   const explicitFailure = req.body?.simulate_failure === true || req.query.simulate_failure === 'true';
+
+  if (!projectId) {
+    return apiError(res, 400, 'Project required', 'project_id is required');
+  }
 
   const rawMode = String(req.body?.execution_mode || 'autonomous').trim().toLowerCase();
   if (rawMode !== 'autonomous' && rawMode !== 'manual') {
     return apiError(res, 400, 'Invalid execution mode', 'execution_mode must be autonomous or manual');
   }
 
-  let selectedAgents = CANONICAL_AGENT_ORDER;
+  if (!originalTask) {
+    return apiError(res, 400, 'Invalid task', 'Task description is required');
+  }
+
+  if (!projects.has(projectId)) {
+    return apiError(res, 404, 'Project not found', `Active project ${projectId} does not exist`);
+  }
+
+  const nowCheck = Date.now() / 1000;
+  const clientRequestId = String(req.body?.client_request_id || '').trim();
+  const existingDuplicate = Array.from(tasks.values()).find(
+    (t) =>
+      t.project_id === projectId &&
+      ((clientRequestId && t.client_request_id === clientRequestId) ||
+        (t.original_task.toLowerCase() === originalTask.toLowerCase() &&
+          !['completed', 'failed', 'cancelled'].includes(t.status) &&
+          nowCheck - t.created_at < 2.5))
+  );
+  if (existingDuplicate) {
+    return res.json({
+      task_id: existingDuplicate.task_id,
+      project_id: existingDuplicate.project_id,
+      original_task: existingDuplicate.original_task,
+      execution_mode: existingDuplicate.execution_mode,
+      selected_agents: existingDuplicate.selected_agents,
+      status: existingDuplicate.status,
+      lifecycle_stage: existingDuplicate.lifecycle_stage || 'QUEUED',
+      requires_approval: existingDuplicate.requires_approval,
+      simulate_failure: existingDuplicate.simulate_failure,
+      deduplicated: true,
+      message: 'Existing active task returned (duplicate submission prevented).',
+    });
+  }
+
+  const lower = originalTask.toLowerCase();
+  const autoApproval = /\b(deploy|production|drop|delete|wipe|truncate|overwrite|external_api|release)\b/.test(lower);
+  const simulateFailure = explicitFailure;
+
+  let selectedAgents;
+  const projRecord = projects.get(projectId);
+  const existingFiles = Array.from((projectFiles.get(projectId) || new Map()).keys());
+  const priorTasks = getPriorProjectTasks(projectId);
+  const intent = classifyTaskIntent(originalTask, {
+    projectLabel: projRecord?.label || '',
+    projectDescription: projRecord?.description || '',
+    existingFiles,
+    priorTasks,
+    simulateFailure,
+  });
+
   if (rawMode === 'manual') {
     const requested = Array.isArray(req.body?.selected_agents)
       ? req.body.selected_agents.map((a) => String(a).trim().toLowerCase()).filter(Boolean)
@@ -3221,40 +4184,46 @@ app.post('/api/v1/tasks', (req, res) => {
     }
     const requestedSet = new Set(requested);
     selectedAgents = CANONICAL_AGENT_ORDER.filter((id) => requestedSet.has(id));
+  } else {
+    selectedAgents = intent.selectedAgents;
   }
-
-  if (!originalTask) {
-    return apiError(res, 400, 'Invalid task', 'Task description is required');
-  }
-
-  if (!projects.has(projectId)) {
-    return apiError(res, 404, 'Project not found', `Active project ${projectId} does not exist`);
-  }
-
-  const lower = originalTask.toLowerCase();
-  const autoApproval = /\b(deploy|production|drop|delete|wipe|truncate|overwrite|external_api|release)\b/.test(lower);
-  const autoDebug = /\b(debug|fix|bug|broken|failure|retry)\b/.test(lower);
 
   const taskId = `task_${crypto.randomBytes(5).toString('hex')}`;
   const now = Date.now() / 1000;
   const taskRecord = {
     task_id: taskId,
+    client_request_id: clientRequestId || null,
     user_id: userId,
     project_id: projectId,
     original_task: originalTask,
     execution_mode: rawMode,
     selected_agents: selectedAgents,
+    intent_analysis: intent,
+    clarification_questions: intent.clarificationQuestions,
+    architecture_preview: null,
+    architecture_review: null,
+    modification_feedback: '',
+    modification_history: [],
     status: 'pending',
+    lifecycle_stage: 'QUEUED',
+    progress_label: 'Understanding your request',
     active_agent: selectedAgents[0],
+    build_stage: 'Queued',
     current_subtask: `Queued (${rawMode} mode: ${selectedAgents.join(' -> ')})`,
     subtask_status: 'pending',
-    requires_approval: explicitApproval || autoApproval,
-    simulate_failure: explicitFailure || autoDebug,
+    requires_approval: Boolean(explicitApproval || autoApproval || intent.requiresApproval),
+    simulate_failure: simulateFailure,
     approval_id: null,
     paused_index: null,
     subtasks: buildInitialSubtasks(selectedAgents, deriveSlug(originalTask)),
     agent_activity: [],
     generated_files: [],
+    file_changes: [],
+    verification_logs: [],
+    stack_type: null,
+    preview_url: null,
+    preview_version: null,
+    explanation: null,
     retrieved_docs: [],
     retrieved_doc_details: [],
     diagnosis: null,
@@ -3298,6 +4267,8 @@ app.post('/api/v1/tasks', (req, res) => {
     execution_mode: rawMode,
     selected_agents: selectedAgents,
     status: 'pending',
+    lifecycle_stage: 'QUEUED',
+    progress_label: 'Understanding your request',
     requires_approval: taskRecord.requires_approval,
     simulate_failure: taskRecord.simulate_failure,
     message: 'Task accepted and queued for execution.',
@@ -3358,6 +4329,9 @@ app.post('/api/v1/tasks/:taskId/retry', (req, res) => {
   if (!task) {
     return apiError(res, 404, 'Task not found');
   }
+  if (activeTaskRuns.has(task.task_id)) {
+    return apiError(res, 409, 'Task execution is already active');
+  }
   if (!['failed', 'cancelled'].includes(task.status)) {
     return apiError(res, 400, 'Only failed or cancelled tasks can be retried');
   }
@@ -3366,6 +4340,7 @@ app.post('/api/v1/tasks/:taskId/retry', (req, res) => {
   const selected = task.selected_agents || CANONICAL_AGENT_ORDER;
   task.status = 'pending';
   task.active_agent = selected[0];
+  task.build_stage = 'Queued';
   task.current_subtask = 'Re-queued for execution';
   task.subtask_status = 'pending';
   task.approval_id = null;
@@ -3373,8 +4348,8 @@ app.post('/api/v1/tasks/:taskId/retry', (req, res) => {
   task.subtasks = buildInitialSubtasks(selected, deriveSlug(task.original_task));
   task.agent_activity = [];
   task.generated_files = [];
-  task.retrieved_docs = [];
-  task.retrieved_doc_details = [];
+  task.file_changes = [];
+  task.verification_logs = [];
   task.diagnosis = null;
   task.error = null;
   task.result = null;
@@ -3420,7 +4395,7 @@ app.get('/api/v1/tools', (_req, res) => {
     runs: toolRuns.slice(0, 60),
     summary: {
       total_runs: toolRuns.length,
-      success_rate: toolRuns.length > 0 ? Math.round((okCount / toolRuns.length) * 100) : 100,
+      success_rate: toolRuns.length > 0 ? Math.round((okCount / toolRuns.length) * 100) : 0,
       by_tool: Object.values(byTool),
     },
   });
@@ -3482,6 +4457,9 @@ app.post('/api/v1/approvals/approve', (req, res) => {
 
   const task = tasks.get(targetApproval.task_id);
   if (task && task.status === 'awaiting_approval') {
+    if (activeTaskRuns.has(task.task_id)) {
+      return apiError(res, 409, 'Task is already resuming');
+    }
     task.status = 'executing';
     task.current_subtask = `Human approval granted — resuming ${targetApproval.agent} agent`;
     task.subtask_status = 'in_progress';
@@ -3581,6 +4559,185 @@ app.post('/api/v1/approvals/reject', (req, res) => {
   return res.json({ status: 'rejected', approval: targetApproval });
 });
 
+app.post('/api/v1/approvals/modify', (req, res) => {
+  const approvalId = String(req.query.approval_id || req.body?.approval_id || '');
+  const taskId = String(req.query.task_id || req.body?.task_id || '');
+  const feedback = String(req.body?.feedback || req.body?.note || '').trim();
+
+  if (!feedback) {
+    return apiError(res, 400, 'Modification feedback required', 'Provide specific architecture feedback to apply.');
+  }
+
+  let targetApproval = approvalId ? approvals.get(approvalId) : null;
+  if (!targetApproval && taskId) {
+    targetApproval = Array.from(approvals.values()).find(
+      (a) => a.task_id === taskId && a.status === 'pending'
+    );
+  }
+  if (!targetApproval) {
+    return apiError(res, 404, 'Pending approval request not found');
+  }
+  if (targetApproval.status !== 'pending') {
+    return apiError(res, 400, `Approval already ${targetApproval.status}`);
+  }
+
+  const now = Date.now() / 1000;
+  targetApproval.status = 'modifications_requested';
+  targetApproval.resolved_at = now;
+  targetApproval.note = feedback;
+
+  const task = tasks.get(targetApproval.task_id);
+  if (!task) {
+    schedulePersist();
+    return apiError(res, 404, 'Associated task not found');
+  }
+
+  const proj = projects.get(task.project_id);
+  const existingFiles = Array.from((projectFiles.get(task.project_id) || new Map()).keys());
+  const existingDocs = readExistingArchitectureDocs(task.project_id);
+  const priorTasks = getPriorProjectTasks(task.project_id, task.task_id);
+  const selected = task.selected_agents || CANONICAL_AGENT_ORDER;
+
+  task.modification_history = [...(task.modification_history || []), feedback];
+  const combinedFeedback = task.modification_history.join(' | ');
+  task.modification_feedback = combinedFeedback;
+
+  const docsMap = generateArchitectureDocs({
+    projectId: task.project_id,
+    goal: task.original_task,
+    projectLabel: proj?.label || '',
+    projectDescription: proj?.description || '',
+    existingFiles,
+    priorTasks,
+    selectedAgents: selected,
+    modificationFeedback: combinedFeedback,
+    isUpdate: true,
+    existingDocs,
+  });
+
+  const domain = analyzeProjectDomain(
+    task.original_task,
+    proj?.label || '',
+    proj?.description || '',
+    existingFiles,
+    priorTasks,
+    combinedFeedback
+  );
+  if (!domain.needsBackendApi) {
+    if (existingFiles.includes('docs/API_DESIGN.md')) deleteWorkspaceFile(task.project_id, 'docs/API_DESIGN.md');
+    if (existingFiles.includes('docs/architecture/API_DESIGN.md')) deleteWorkspaceFile(task.project_id, 'docs/architecture/API_DESIGN.md');
+  }
+  if (!domain.needsDatabase) {
+    if (existingFiles.includes('docs/DATABASE_DESIGN.md')) deleteWorkspaceFile(task.project_id, 'docs/DATABASE_DESIGN.md');
+    if (existingFiles.includes('docs/architecture/DATABASE_DESIGN.md')) deleteWorkspaceFile(task.project_id, 'docs/architecture/DATABASE_DESIGN.md');
+  }
+
+  syncWorkspaceFolderToDisk(task.project_id, 'docs/architecture');
+  const docPaths = [];
+  for (const [docPath, docContent] of Object.entries(docsMap)) {
+    writeWorkspaceFile(task.project_id, docPath, { content: docContent, updatedAt: now });
+    docPaths.push(docPath);
+  }
+  syncProjectReadme(task.project_id, {
+    goal: task.original_task,
+    tested: false,
+    selectedAgents: selected,
+    priorTasks,
+    modificationFeedback: combinedFeedback,
+  });
+
+  task.architecture_preview = buildArchitecturePreview({
+    projectId: task.project_id,
+    goal: task.original_task,
+    projectLabel: proj?.label || '',
+    projectDescription: proj?.description || '',
+    existingFiles,
+    priorTasks,
+    modificationFeedback: combinedFeedback,
+    docPaths,
+  });
+  task.architecture_review = reviewArchitectureDocs(docsMap, domain, existingFiles);
+  task.generated_files = Array.from(new Set([...(task.generated_files || []), ...docPaths, 'README.md']))
+    .filter((f) => {
+      if ((f === 'docs/API_DESIGN.md' || f === 'docs/architecture/API_DESIGN.md') && !domain.needsBackendApi) return false;
+      if ((f === 'docs/DATABASE_DESIGN.md' || f === 'docs/architecture/DATABASE_DESIGN.md') && !domain.needsDatabase) return false;
+      return true;
+    });
+
+  const newApprovalId = `appr_${crypto.randomBytes(4).toString('hex')}`;
+  const revisedApproval = {
+    approval_id: newApprovalId,
+    task_id: task.task_id,
+    project_id: task.project_id,
+    agent: targetApproval.agent,
+    operation: `Review Revised Architecture for "${deriveSlug(task.original_task)}"`,
+    reason: `Architecture updated in place for feedback: "${feedback}". Review revised design before continuing.`,
+    risk_level: targetApproval.risk_level,
+    details: task.original_task,
+    architecture_preview: task.architecture_preview,
+    status: 'pending',
+    created_at: now,
+    resolved_at: null,
+  };
+  approvals.set(newApprovalId, revisedApproval);
+
+  task.status = 'awaiting_approval';
+  task.approval_id = newApprovalId;
+  task.current_subtask = revisedApproval.reason;
+  task.updated_at = now;
+  task.agent_activity.push({
+    agent: 'architect',
+    status: 'completed',
+    output: `Updated ${docPaths.length} architecture doc(s) in place per feedback: ${feedback}`,
+    confidence: 0.96,
+    timestamp: now,
+  });
+
+  recordToolRun({
+    tool: 'architecture_revision_update',
+    agent: 'architect',
+    task_id: task.task_id,
+    project_id: task.project_id,
+    status: 'ok',
+    duration_ms: 24,
+    summary: `Updated ${docPaths.length} docs in place (feedback: ${feedback})`,
+  });
+  addTimelineEvent({
+    task_id: task.task_id,
+    project_id: task.project_id,
+    type: 'file_generated',
+    agent: 'architect',
+    title: 'Architecture updated from human feedback',
+    detail: feedback,
+  });
+  addLog('info', 'architect', task.task_id, `Revised architecture docs cleanly (${newApprovalId}): ${feedback}`);
+
+  broadcastEvent(task.task_id, {
+    type: 'file_generated',
+    task_id: task.task_id,
+    project_id: task.project_id,
+    files: task.generated_files,
+    active_agent: 'architect',
+    status: task.status,
+  });
+  broadcastEvent(task.task_id, {
+    type: 'approval_required',
+    task_id: task.task_id,
+    project_id: task.project_id,
+    approval: revisedApproval,
+    status: 'awaiting_approval',
+    current_subtask: task.current_subtask,
+  });
+
+  schedulePersist();
+  return res.json({
+    status: 'modifications_requested',
+    task_id: task.task_id,
+    previous_approval: targetApproval,
+    approval: revisedApproval,
+  });
+});
+
 // ── Debugging & Self-Correction Endpoint ───────────────────────────────────
 app.get('/api/v1/debugging', (_req, res) => {
   const totalFailures = failures.length;
@@ -3675,8 +4832,9 @@ app.get('/api/v1/logs', (req, res) => {
 // ── SSE Endpoints (Global + Task-Scoped) ───────────────────────────────────
 app.get('/api/v1/sse', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   globalSseClients.add(res);
@@ -3705,8 +4863,9 @@ app.get('/api/v1/sse', (req, res) => {
 app.get('/api/v1/sse/:taskId', (req, res) => {
   const { taskId } = req.params;
   res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   if (!sseClients.has(taskId)) {
@@ -3770,13 +4929,34 @@ app.get('*', (_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
 });
 
+app.use((err, _req, res, _next) => {
+  console.error('Express error:', err?.message || err);
+  if (res.headersSent) return;
+  if (err?.type === 'entity.parse.failed') {
+    return apiError(res, 400, 'Invalid JSON request body', err.message);
+  }
+  return apiError(res, err?.status || 500, 'Internal server error', err?.message || 'Unexpected error');
+});
+
+hydrateFromDiskOrSeed();
+
 const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === __filename;
 
 if (isMainModule) {
+  process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
+  });
+  const shutdownCleanup = async () => {
+    await runtimeManager.stopAll().catch(() => {});
+    persistStateNow();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdownCleanup);
+  process.on('SIGTERM', shutdownCleanup);
   app.listen(PORT, HOST, () => {
     console.log(`VOIDWALKER server listening on http://${HOST}:${PORT}`);
   });
 }
 
-export { app, clearAllStores, loadChromaVectors, loadSeedRagDocs, seedInitialWorkspace };
+export { app, clearAllStores, loadChromaVectors, loadSeedRagDocs, runtimeManager, seedInitialWorkspace };

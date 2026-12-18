@@ -187,8 +187,22 @@ export function TimelinePage() {
           </div>
         ) : events.length === 0 ? (
           <EmptyState
-            title="No timeline events match filters"
-            description="Adjust filters or run a task to populate chronological agent execution events."
+            title={
+              projectFilter === 'all' &&
+              taskFilter === 'all' &&
+              agentFilter === 'all' &&
+              typeFilter === 'all'
+                ? 'No recent activity.'
+                : 'No timeline events match filters'
+            }
+            description={
+              projectFilter === 'all' &&
+              taskFilter === 'all' &&
+              agentFilter === 'all' &&
+              typeFilter === 'all'
+                ? 'Submit a task or create a project to record real execution events.'
+                : 'Adjust filters or run a task to populate chronological agent execution events.'
+            }
           />
         ) : (
           <div className="divide-y divide-slate-800/80">

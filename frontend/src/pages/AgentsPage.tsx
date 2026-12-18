@@ -4,7 +4,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { API_PATHS, apiRequest } from '../services/api';
 import { AGENT_LIST, formatTimestamp, toList } from '../lib/backend-data';
 import { AgentPipelineBar } from '../components/AgentPipelineBar';
-import { AgentTag, ErrorBanner, StatusBadge } from '../components/SharedUi';
+import { AgentTag, EmptyState, ErrorBanner, StatusBadge } from '../components/SharedUi';
 import { IconArrowRight, IconPlay, IconRotateCcw } from '../components/Icons';
 
 interface AgentStateRecord {
@@ -51,6 +51,7 @@ export function AgentsPage() {
     'architect',
     'developer',
     'tester',
+    'debugger',
     'reviewer',
     'memory',
   ]);
@@ -201,63 +202,63 @@ export function AgentsPage() {
         ) : null}
       </section>
 
-      {/* 8 Agent Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-        {(agents.length > 0
-          ? agents
-          : AGENT_LIST.map((m) => ({
-              ...m,
-              description: m.role,
-              status: agentsQuery.isError ? 'unavailable' : 'idle',
-              active_task_id: null,
-              current_subtask: '',
-              runs: 0,
-              successes: 0,
-              errors: 0,
-              confidence: 0.95,
-              last_output: '',
-              last_run_at: null,
-            }))
-        ).map((agent) => {
-          const isActive = activeAgentId === agent.id;
-          const isSelected = selectedAgentId === agent.id;
-          const canonicalStatus = isActive ? 'running' : agent.status === 'active' ? 'running' : agent.status;
-          return (
-            <button
-              key={agent.id}
-              type="button"
-              onClick={() => selectAgent(agent.id)}
-              className={`text-left rounded-lg border p-4 transition-colors ${
-                isActive
-                  ? 'bg-[#141E30]'
-                  : isSelected
-                    ? 'bg-[#121A2B] border-slate-600'
-                    : 'bg-[#0F1623] border-slate-800/90 hover:border-slate-700'
-              }`}
-              style={isActive ? { borderColor: agent.color } : undefined}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <span
-                    className="w-2 h-2 rounded-sm shrink-0"
-                    style={{ backgroundColor: agent.color }}
-                  />
-                  <h3 className="text-sm font-semibold text-slate-100">{agent.name}</h3>
+      {/* Agent Cards Grid */}
+      {agentsQuery.isLoading && agents.length === 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+          {Array.from({ length: 4 }).map((_, idx) => (
+            <div key={idx} className="h-36 rounded-lg border border-slate-800/90 bg-[#0F1623] animate-pulse" />
+          ))}
+        </div>
+      ) : agents.length === 0 ? (
+        <div className="rounded-lg border border-slate-800/90 bg-[#0F1623] p-6">
+          <EmptyState
+            title="No agent data available."
+            description="Agent availability and execution metrics will appear here when connected to the backend."
+          />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+          {agents.map((agent) => {
+            const isActive = activeAgentId === agent.id;
+            const isSelected = selectedAgentId === agent.id;
+            const canonicalStatus = isActive ? 'running' : agent.status === 'active' ? 'running' : agent.status;
+            return (
+              <button
+                key={agent.id}
+                type="button"
+                onClick={() => selectAgent(agent.id)}
+                className={`text-left rounded-lg border p-4 transition-colors ${
+                  isActive
+                    ? 'bg-[#141E30]'
+                    : isSelected
+                      ? 'bg-[#121A2B] border-slate-600'
+                      : 'bg-[#0F1623] border-slate-800/90 hover:border-slate-700'
+                }`}
+                style={isActive ? { borderColor: agent.color } : undefined}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="w-2 h-2 rounded-sm shrink-0"
+                      style={{ backgroundColor: agent.color }}
+                    />
+                    <h3 className="text-sm font-semibold text-slate-100">{agent.name}</h3>
+                  </div>
+                  <StatusBadge status={canonicalStatus} />
                 </div>
-                <StatusBadge status={canonicalStatus} />
-              </div>
 
-              <p className="mt-1 text-xs font-medium text-slate-300">{agent.role}</p>
-              <p className="mt-1 text-xs text-slate-400 line-clamp-2">{agent.description}</p>
+                <p className="mt-1 text-xs font-medium text-slate-300">{agent.role}</p>
+                <p className="mt-1 text-xs text-slate-400 line-clamp-2">{agent.description}</p>
 
-              <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-xs tabular-nums text-slate-400">
-                <span>{agent.successes} completed</span>
-                <span>{agent.errors > 0 ? `${agent.errors} issues` : 'No issues'}</span>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+                <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-xs tabular-nums text-slate-400">
+                  <span>{agent.successes} completed</span>
+                  <span>{agent.errors > 0 ? `${agent.errors} issues` : 'No issues'}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Selected Agent Detail + Live Handoff Stream */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">

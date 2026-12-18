@@ -9,6 +9,7 @@ import {
   clearAllStores,
   loadChromaVectors,
   loadSeedRagDocs,
+  runtimeManager,
   seedInitialWorkspace,
 } from '../server.js';
 
@@ -63,8 +64,10 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
   });
 
   after(async () => {
+    await runtimeManager.stopAll();
     clearAllStores();
     if (server) {
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
     }
   });
@@ -198,9 +201,13 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     assert.ok(done.generated_files.includes('student_attendance.py'));
     assert.ok(done.generated_files.includes('test_student_attendance.py'));
 
-    // Verify debugger was skipped since no failure occurred
-    const skippedDbg = done.subtasks.find((s) => s.agent === 'debugger');
-    assert.equal(skippedDbg?.status, 'skipped');
+    // Verify debugger ran a proactive diagnostic sweep instead of sitting skipped/idle
+    const dbgSubtask = done.subtasks.find((s) => s.agent === 'debugger');
+    assert.equal(dbgSubtask?.status, 'completed');
+    assert.ok(done.agent_activity.some((a) => a.agent === 'debugger' && a.status === 'completed'));
+    const agentsAfter = await apiJson('/api/v1/agents');
+    const dbgState = agentsAfter.data.agents.find((a) => a.id === 'debugger');
+    assert.ok(dbgState && dbgState.runs >= 1 && dbgState.successes >= 1 && dbgState.last_output.length > 0);
 
     // Fetch generated Python files and execute them inside a temporary directory
     const codeFile = await apiJson(`/api/v1/projects/${projectId}/files/student_attendance.py`);
@@ -565,5 +572,716 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     assert.equal(expRes.status, 200);
     assert.equal(expRes.headers.get('x-export-file-count'), '1');
   });
+
+  it('generates static HTML/CSS/JS apps without crashing and recovers cleanly from malformed JSON', async () => {
+    const badJsonRes = await fetch(`${baseUrl}/api/v1/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid json',
+    });
+    assert.equal(badJsonRes.status, 400);
+
+    const genericProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Landing Page', description: 'Static web test' }),
+    });
+    assert.equal(genericProj.status, 200);
+    const genericTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: genericProj.data.project_id,
+        original_task: 'Create an index.html landing page',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(genericTask.status, 200);
+    const genericDone = await pollTaskUntil(genericTask.data.task_id, (t) => t.status === 'completed');
+    assert.ok(genericDone.generated_files.includes('index.html'));
+
+    const facProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Faculty Attendance Management System', description: 'Attendance web preview' }),
+    });
+    assert.equal(facProj.status, 200);
+    const facTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: facProj.data.project_id,
+        original_task: 'create the index.html file for this project',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const facDone = await pollTaskUntil(facTask.data.task_id, (t) => t.status === 'completed');
+    assert.ok(facDone.generated_files.includes('index.html'));
+    assert.ok(facDone.generated_files.includes('app.js'));
+
+    const startRes = await apiJson(`/api/v1/projects/${facProj.data.project_id}/preview/start`, { method: 'POST' });
+    assert.equal(startRes.status, 200);
+    const htmlRes = await fetch(`${baseUrl}/api/v1/projects/${facProj.data.project_id}/preview/app/`);
+    assert.equal(htmlRes.status, 200);
+    const htmlText = await htmlRes.text();
+    assert.match(htmlText, /Mark Daily Attendance/);
+  });
+
+  it('A/D: generates real architecture docs and truthful README on planning tasks with SSE anti-buffering headers', async () => {
+    const projRes = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Task_Manager_Arch', description: 'Task Management web app with backend API and PostgreSQL database' }),
+    });
+    assert.equal(projRes.status, 200);
+    const projectId = projRes.data.project_id;
+
+    // SSE headers must disable proxy buffering
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/v1/sse`, { signal: sseController.signal });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get('x-accel-buffering'), 'no');
+    assert.match(sseRes.headers.get('cache-control') || '', /no-transform/);
+    sseController.abort();
+
+    const taskRes = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: projectId,
+        original_task: 'Design system architecture and planning documentation for a Task Management web app with REST API and database',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(taskRes.status, 200);
+    assert.deepEqual(taskRes.data.selected_agents, ['planner', 'researcher', 'architect', 'reviewer', 'memory']);
+
+    const done = await pollTaskUntil(taskRes.data.task_id, (t) => t.status === 'completed');
+    assert.ok(done.generated_files.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(done.generated_files.includes('docs/architecture/REQUIREMENTS.md'));
+    assert.ok(done.generated_files.includes('docs/architecture/API_DESIGN.md'));
+    assert.ok(done.generated_files.includes('docs/architecture/DATABASE_DESIGN.md'));
+    assert.ok(done.generated_files.includes('README.md'));
+
+    const filesRes = await apiJson(`/api/v1/projects/${projectId}/files`);
+    const fileNames = filesRes.data.map((f) => f.name);
+    assert.ok(fileNames.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(fileNames.includes('docs/architecture/TESTING_PLAN.md'));
+    assert.ok(fileNames.includes('README.md'));
+
+    const readmeRes = await fetch(`${baseUrl}/api/v1/projects/${projectId}/files/README.md`);
+    const readmeText = await readmeRes.text();
+    assert.match(readmeText, /```mermaid/);
+    assert.match(readmeText, /### Implemented/);
+    assert.match(readmeText, /### Tested/);
+    assert.match(readmeText, /### Planned/);
+    assert.match(readmeText, /have not been executed yet/i);
+  });
+
+  it('B/E: omits irrelevant backend/DB docs for standalone browser games and isolates workspaces', async () => {
+    const gameProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Game_Arch_Isolation', description: 'Standalone Tic-Tac-Toe browser game' }),
+    });
+    const otherProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Isolated_Sibling', description: 'Empty sibling project' }),
+    });
+
+    const taskRes = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: gameProj.data.project_id,
+        original_task: 'Design architecture for a standalone Tic-Tac-Toe browser game',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const done = await pollTaskUntil(taskRes.data.task_id, (t) => t.status === 'completed');
+    assert.ok(done.generated_files.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(!done.generated_files.includes('docs/architecture/DATABASE_DESIGN.md'));
+    assert.ok(!done.generated_files.includes('docs/architecture/API_DESIGN.md'));
+
+    const otherFiles = await apiJson(`/api/v1/projects/${otherProj.data.project_id}/files`);
+    assert.equal(otherFiles.data.length, 0);
+  });
+
+  it('C: creates nested folders, prevents path traversal, and updates files without clobbering unrelated files', async () => {
+    const projRes = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Folder_Ops_Test', description: 'Folder & file isolation' }),
+    });
+    const projectId = projRes.data.project_id;
+
+    const travFolder = await apiJson(`/api/v1/projects/${projectId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ path: '../escape' }),
+    });
+    assert.equal(travFolder.status, 403);
+
+    const okFolder = await apiJson(`/api/v1/projects/${projectId}/folders`, {
+      method: 'POST',
+      body: JSON.stringify({ path: 'docs/specs' }),
+    });
+    assert.equal(okFolder.status, 200);
+    assert.ok(okFolder.data.folders.includes('docs'));
+    assert.ok(okFolder.data.folders.includes('docs/specs'));
+
+    await apiJson(`/api/v1/projects/${projectId}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'docs/specs/v1.md', content: 'initial spec\n' }),
+    });
+    await apiJson(`/api/v1/projects/${projectId}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'notes.txt', content: 'keep untouched\n' }),
+    });
+    await apiJson(`/api/v1/projects/${projectId}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'docs/specs/v1.md', content: 'updated spec\n' }),
+    });
+
+    const notesRes = await fetch(`${baseUrl}/api/v1/projects/${projectId}/files/notes.txt`);
+    assert.equal(await notesRes.text(), 'keep untouched\n');
+
+    const foldersGet = await apiJson(`/api/v1/projects/${projectId}/folders`);
+    assert.equal(foldersGet.status, 200);
+    assert.ok(foldersGet.data.folders.includes('docs/specs'));
+  });
+
+  it('F: resumes paused approval task cleanly to generate docs/code without 502', async () => {
+    const projRes = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Approval_Docs_Flow', description: 'Gated execution verification' }),
+    });
+    const projectId = projRes.data.project_id;
+
+    const taskRes = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: projectId,
+        original_task: 'Build a small helper module with approval gate',
+        execution_mode: 'autonomous',
+        require_approval: true,
+      }),
+    });
+    assert.equal(taskRes.status, 200);
+    const taskId = taskRes.data.task_id;
+
+    const paused = await pollTaskUntil(taskId, (t) => t.status === 'awaiting_approval');
+    assert.ok(paused.approval_id);
+
+    const apprRes = await apiJson('/api/v1/approvals/approve', {
+      method: 'POST',
+      body: JSON.stringify({ task_id: taskId, approval_id: paused.approval_id }),
+    });
+    assert.equal(apprRes.status, 200);
+
+    const done = await pollTaskUntil(taskId, (t) => t.status === 'completed');
+    assert.ok(done.generated_files.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(done.generated_files.includes('README.md'));
+  });
+
+  it('G: handles natural-language architecture intents, Faculty Attendance ER/API docs, Frontend-only omission, update without duplicates, and approval modifications', async () => {
+    // 1. Faculty Attendance Management System ("Design the complete system architecture.")
+    const facProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Faculty Attendance Management System',
+        description: 'Portal for faculty roll call, student rosters, and attendance analytics reports',
+      }),
+    });
+    assert.equal(facProj.status, 200);
+    const facPid = facProj.data.project_id;
+
+    const facTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: facPid,
+        original_task: 'Design the complete system architecture.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(facTask.status, 200);
+    assert.deepEqual(facTask.data.selected_agents, ['planner', 'researcher', 'architect', 'reviewer', 'memory']);
+
+    const facDone = await pollTaskUntil(facTask.data.task_id, (t) => t.status === 'completed');
+    assert.ok(facDone.generated_files.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(facDone.generated_files.includes('docs/architecture/API_DESIGN.md'));
+    assert.ok(facDone.generated_files.includes('docs/architecture/DATABASE_DESIGN.md'));
+    assert.ok(facDone.generated_files.includes('docs/architecture/SYSTEM_DIAGRAM.md'));
+    assert.ok(facDone.architecture_review?.passed);
+
+    const dbDocRes = await fetch(`${baseUrl}/api/v1/projects/${facPid}/files/docs/architecture/DATABASE_DESIGN.md`);
+    const dbDocText = await dbDocRes.text();
+    assert.match(dbDocText, /erDiagram/);
+    assert.match(dbDocText, /FACULTY/);
+    assert.match(dbDocText, /ATTENDANCE_RECORDS/);
+
+    // 2. Update existing architecture cleanly without duplicates & preserve custom code file
+    await apiJson(`/api/v1/projects/${facPid}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'custom_keep.txt', content: 'preserve-me' }),
+    });
+    const updTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: facPid,
+        original_task: 'Update the existing architecture based on the latest requirements.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.deepEqual(updTask.data.selected_agents, ['planner', 'researcher', 'architect', 'reviewer', 'memory']);
+    await pollTaskUntil(updTask.data.task_id, (t) => t.status === 'completed');
+    const facFilesRes = await apiJson(`/api/v1/projects/${facPid}/files`);
+    const facNames = facFilesRes.data.map((f) => f.name);
+    assert.ok(facNames.includes('custom_keep.txt'));
+    assert.equal(facNames.filter((n) => /ARCHITECTURE\.md$/i.test(n)).length, 1);
+
+    // 3. Frontend-only project omits backend/DB docs
+    const feProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Frontend Portfolio Site',
+        description: 'Frontend-only static web portfolio dashboard with no backend',
+      }),
+    });
+    const feTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: feProj.data.project_id,
+        original_task: 'Create the architecture.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.deepEqual(feTask.data.selected_agents, ['planner', 'researcher', 'architect', 'reviewer', 'memory']);
+    const feDone = await pollTaskUntil(feTask.data.task_id, (t) => t.status === 'completed');
+    assert.ok(feDone.generated_files.includes('docs/architecture/ARCHITECTURE.md'));
+    assert.ok(!feDone.generated_files.includes('docs/architecture/API_DESIGN.md'));
+    assert.ok(!feDone.generated_files.includes('docs/architecture/DATABASE_DESIGN.md'));
+
+    // 4. Human approval checkpoint with architecture_preview + Request Modifications loop
+    const modProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Approval Mod Check',
+        description: 'Interactive frontend utility app',
+      }),
+    });
+    const gated = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: modProj.data.project_id,
+        original_task: 'Create the architecture and README.',
+        execution_mode: 'autonomous',
+        require_approval: true,
+      }),
+    });
+    const paused = await pollTaskUntil(gated.data.task_id, (t) => t.status === 'awaiting_approval');
+    assert.ok(paused.architecture_preview);
+    assert.ok(paused.architecture_preview.system_diagram.includes('mermaid'));
+
+    const modRes = await apiJson('/api/v1/approvals/modify', {
+      method: 'POST',
+      body: JSON.stringify({
+        approval_id: paused.approval_id,
+        feedback: 'Add LocalStorage persistence and REST API sync with SQLite database',
+      }),
+    });
+    assert.equal(modRes.status, 200);
+    assert.ok(modRes.data.approval.approval_id);
+    assert.ok(modRes.data.approval.architecture_preview.needs_database);
+
+    const apprFinal = await apiJson('/api/v1/approvals/approve', {
+      method: 'POST',
+      body: JSON.stringify({ approval_id: modRes.data.approval.approval_id }),
+    });
+    assert.equal(apprFinal.status, 200);
+    const modDone = await pollTaskUntil(gated.data.task_id, (t) => t.status === 'completed');
+    assert.ok(modDone.generated_files.includes('docs/architecture/DATABASE_DESIGN.md'));
+  });
+
+  it('H: supports file rename with collision/traversal guards and autonomous full-stack synthesis + isolated live preview + iterative edit', async () => {
+    // 1. File rename validation, collision, and traversal safety
+    const renProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Rename Guard Project', description: 'Workspace rename checks' }),
+    });
+    assert.equal(renProj.status, 200);
+    const renPid = renProj.data.project_id;
+
+    await apiJson(`/api/v1/projects/${renPid}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'draft.txt', content: 'hello rename' }),
+    });
+    await apiJson(`/api/v1/projects/${renPid}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'existing.txt', content: 'occupied' }),
+    });
+
+    const travRen = await apiJson(`/api/v1/projects/${renPid}/files/rename`, {
+      method: 'PATCH',
+      body: JSON.stringify({ old_name: 'draft.txt', new_name: '../escape.txt' }),
+    });
+    assert.equal(travRen.status, 403);
+
+    const collisionRen = await apiJson(`/api/v1/projects/${renPid}/files/rename`, {
+      method: 'PATCH',
+      body: JSON.stringify({ old_name: 'draft.txt', new_name: 'existing.txt' }),
+    });
+    assert.equal(collisionRen.status, 409);
+
+    const missingRen = await apiJson(`/api/v1/projects/${renPid}/files/rename`, {
+      method: 'PATCH',
+      body: JSON.stringify({ old_name: 'nope.txt', new_name: 'renamed.txt' }),
+    });
+    assert.equal(missingRen.status, 404);
+
+    const okRen = await apiJson(`/api/v1/projects/${renPid}/files/rename`, {
+      method: 'PATCH',
+      body: JSON.stringify({ old_name: 'draft.txt', new_name: 'notes/renamed.txt' }),
+    });
+    assert.equal(okRen.status, 200);
+    assert.equal(okRen.data.name, 'notes/renamed.txt');
+
+    // 2. Full-stack Faculty Attendance app synthesis, real verification logs, and isolated Node+SQLite preview proxy
+    const fsProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Faculty Attendance Portal',
+        description: 'Full-stack attendance management with SQLite and dashboard',
+      }),
+    });
+    assert.equal(fsProj.status, 200);
+    const fsPid = fsProj.data.project_id;
+
+    const buildTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: fsPid,
+        original_task:
+          'Build a modern Faculty Attendance Management System with a dashboard, faculty registration, daily attendance, attendance history and reports.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(buildTask.status, 200);
+
+    const built = await pollTaskUntil(buildTask.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(built.build_stage, 'Completed');
+    assert.equal(built.stack_type, 'node_fullstack');
+    assert.ok(Array.isArray(built.verification_logs) && built.verification_logs.length > 0);
+    assert.ok(Array.isArray(built.file_changes) && built.file_changes.length > 0);
+    assert.ok(built.generated_files.includes('backend/server.mjs'));
+    assert.ok(built.generated_files.includes('backend/db.mjs'));
+    assert.ok(built.generated_files.includes('database/schema.sql'));
+    assert.ok(built.generated_files.includes('frontend/index.html'));
+    assert.ok(built.generated_files.includes('tests/app.test.mjs'));
+
+    // Preserve a custom user file across iterative follow-up edits
+    await apiJson(`/api/v1/projects/${fsPid}/files`, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'custom_notes.txt', content: 'do-not-clobber' }),
+    });
+
+    // Start isolated Node.js full-stack preview
+    const started = await apiJson(`/api/v1/projects/${fsPid}/preview/start`, { method: 'POST' });
+    assert.equal(started.status, 200);
+    assert.equal(started.data.status, 'running');
+    assert.equal(started.data.stack_type, 'node_fullstack');
+    assert.ok(started.data.port > 0);
+
+    // Fetch SPA HTML via preview proxy and check base href injection
+    const appHtmlRes = await fetch(`${baseUrl}/api/v1/projects/${fsPid}/preview/app/`);
+    assert.equal(appHtmlRes.status, 200);
+    const appHtml = await appHtmlRes.text();
+    assert.match(appHtml, /<base href="\/api\/v1\/projects\/[^"]+\/preview\/app\/"/);
+
+    // Verify full-stack SQLite API through reverse proxy (POST + GET)
+    const createFacRes = await apiJson(`/api/v1/projects/${fsPid}/preview/app/api/faculty`, {
+      method: 'POST',
+      body: JSON.stringify({
+        faculty_id: 'FAC-TEST-99',
+        full_name: 'Dr. Kavya Rao',
+        department: 'Computer Science',
+        designation: 'Professor',
+        email: 'kavya.rao@campus.edu',
+      }),
+    });
+    assert.equal(createFacRes.status, 201);
+
+    const listFacRes = await apiJson(`/api/v1/projects/${fsPid}/preview/app/api/faculty`);
+    assert.equal(listFacRes.status, 200);
+    assert.ok(listFacRes.data.faculty.some((f) => f.faculty_id === 'FAC-TEST-99'));
+
+    const logsRes = await apiJson(`/api/v1/projects/${fsPid}/preview/logs`);
+    assert.equal(logsRes.status, 200);
+    assert.ok(Array.isArray(logsRes.data.logs));
+
+    // Concurrent second preview (static Tic-Tac-Toe) running alongside node_fullstack
+    const gameProj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Concurrent Game', description: 'Second simultaneous preview' }),
+    });
+    const gamePid = gameProj.data.project_id;
+    const gameTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: gamePid,
+        original_task: 'Build Tic-Tac-Toe web game',
+        execution_mode: 'autonomous',
+      }),
+    });
+    await pollTaskUntil(gameTask.data.task_id, (t) => t.status === 'completed');
+    const gamePreview = await apiJson(`/api/v1/projects/${gamePid}/preview/start`, { method: 'POST' });
+    assert.equal(gamePreview.status, 200);
+    assert.equal(gamePreview.data.status, 'running');
+
+    // Stop previews before iterative edit
+    await apiJson(`/api/v1/projects/${gamePid}/preview/stop`, { method: 'POST' });
+    await apiJson(`/api/v1/projects/${fsPid}/preview/stop`, { method: 'POST' });
+
+    // 3. Iterative NL edit: switch to light theme & verify SQLite DB + custom_notes.txt remain intact
+    const editTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: fsPid,
+        original_task: 'Switch UI to light theme and add department summary report',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(editTask.status, 200);
+    const edited = await pollTaskUntil(editTask.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(edited.intent_analysis?.intentType, 'code_edit');
+
+    const keepRes = await fetch(`${baseUrl}/api/v1/projects/${fsPid}/files/custom_notes.txt`);
+    assert.equal(keepRes.status, 200);
+    assert.equal(await keepRes.text(), 'do-not-clobber');
+
+    const cssAfter = await fetch(`${baseUrl}/api/v1/projects/${fsPid}/files/frontend/styles.css`);
+    assert.match(await cssAfter.text(), /#f8fafc/i);
+
+    const restarted = await apiJson(`/api/v1/projects/${fsPid}/preview/start`, { method: 'POST' });
+    assert.equal(restarted.status, 200);
+    const listAfterEdit = await apiJson(`/api/v1/projects/${fsPid}/preview/app/api/faculty`);
+    assert.equal(listAfterEdit.status, 200);
+    assert.ok(listAfterEdit.data.faculty.some((f) => f.faculty_id === 'FAC-TEST-99'));
+
+    await apiJson(`/api/v1/projects/${fsPid}/preview/stop`, { method: 'POST' });
+  });
+
+  it('I: executes all 10 autonomous app-builder acceptance scenarios including informal NL UI edits, post-run preview sync, real error repair, and project isolation', async () => {
+    // Test 1: Simple task management app from scratch
+    const projA = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'TaskFlow Workspace',
+        description: 'Modern task management web app with dashboard, sidebar, and REST API',
+      }),
+    });
+    assert.equal(projA.status, 200);
+    const pidA = projA.data.project_id;
+
+    const t1 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Create a simple modern task management application.',
+        execution_mode: 'autonomous',
+        client_request_id: 'req-acc-1',
+      }),
+    });
+    assert.equal(t1.status, 200);
+    // Test 9b: Duplicate request protection via client_request_id
+    const t1Dup = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Create a simple modern task management application.',
+        execution_mode: 'autonomous',
+        client_request_id: 'req-acc-1',
+      }),
+    });
+    assert.equal(t1Dup.status, 200);
+    assert.equal(t1Dup.data.task_id, t1.data.task_id);
+
+    const d1 = await pollTaskUntil(t1.data.task_id, (t) => t.status === 'completed', 25000);
+    assert.equal(d1.lifecycle_stage, 'COMPLETED');
+    assert.equal(d1.stack_type, 'node_fullstack');
+    assert.ok(d1.generated_files.includes('backend/server.mjs'));
+    assert.ok(d1.generated_files.includes('frontend/index.html'));
+    assert.ok(d1.generated_files.includes('frontend/styles.css'));
+    assert.ok(d1.generated_files.includes('frontend/app.js'));
+
+    // Test 2: Informal UI enhancement ("Make the UI colorful and attractive.")
+    const t2 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Make the UI colorful and attractive.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d2 = await pollTaskUntil(t2.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(d2.intent_analysis?.intentType, 'code_edit');
+    assert.equal(d2.intent_analysis?.primaryIntent, 'IMPROVE');
+    const css2 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/styles.css`)).text();
+    assert.match(css2, /linear-gradient/i);
+
+    // Test 3: Add search bar ("Add a search bar to the task list.")
+    const t3 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Add a search bar to the task list.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d3 = await pollTaskUntil(t3.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(d3.intent_analysis?.intentType, 'code_edit');
+    const html3 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/index.html`)).text();
+    const js3 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/app.js`)).text();
+    assert.match(html3, /id="vw-search-input"/);
+    assert.match(js3, /applyVwSearchFilter/);
+
+    // Test 4: Collapsible sidebar ("Make the sidebar collapsible.")
+    const t4 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Make the sidebar collapsible.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d4 = await pollTaskUntil(t4.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(d4.intent_analysis?.intentType, 'code_edit');
+    const html4 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/index.html`)).text();
+    const css4 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/styles.css`)).text();
+    const js4 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/app.js`)).text();
+    assert.match(html4, /id="sidebar-toggle-btn"/);
+    assert.match(css4, /\.sidebar-collapsed/);
+    assert.match(js4, /sidebar-toggle-btn/);
+
+    // Test 5 & Test 10: Start Live Preview FIRST, verify live running API, then modify WHILE preview runs
+    const runTask = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Run the application.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const runDone = await pollTaskUntil(runTask.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(runDone.intent_analysis?.intentType, 'run_preview');
+
+    const prevStatus1 = await apiJson(`/api/v1/projects/${pidA}/preview/status`);
+    assert.equal(prevStatus1.status, 200);
+    assert.equal(prevStatus1.data.status, 'running');
+    const initialVersion = prevStatus1.data.preview_version || 1;
+
+    // Seed a SQLite record via preview proxy to verify SQLite survives live post-run edit
+    const recSeed = await apiJson(`/api/v1/projects/${pidA}/preview/app/api/records`, {
+      method: 'POST',
+      body: JSON.stringify({
+        code: 'REC-LIVE-01',
+        title: 'Live Preview Persistence Check',
+        category: 'Platform',
+        status: 'active',
+        owner: 'QA',
+      }),
+    });
+    assert.equal(recSeed.status, 201);
+
+    // Edit while preview is running
+    const t5 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Change the dashboard background to a light theme and improve the cards.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d5 = await pollTaskUntil(t5.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(d5.intent_analysis?.intentType, 'code_edit');
+    assert.ok((d5.preview_version || 0) > initialVersion);
+
+    const prevStatus2 = await apiJson(`/api/v1/projects/${pidA}/preview/status`);
+    assert.equal(prevStatus2.data.status, 'running');
+    assert.ok(prevStatus2.data.preview_version > initialVersion);
+
+    const liveHtmlRes = await fetch(`${baseUrl}/api/v1/projects/${pidA}/preview/app/`);
+    assert.equal(liveHtmlRes.status, 200);
+    assert.match(liveHtmlRes.headers.get('cache-control') || '', /no-store/);
+
+    const liveCssRes = await fetch(`${baseUrl}/api/v1/projects/${pidA}/preview/app/styles.css`);
+    assert.equal(liveCssRes.status, 200);
+    const liveCssText = await liveCssRes.text();
+    assert.match(liveCssText, /#f8fafc/i);
+    assert.match(liveCssText, /box-shadow:/i);
+
+    // Test 7: Consecutive edits all remain present simultaneously
+    const liveHtmlText = await liveHtmlRes.text();
+    assert.match(liveHtmlText, /id="vw-search-input"/);
+    assert.match(liveHtmlText, /id="sidebar-toggle-btn"/);
+    assert.match(liveCssText, /linear-gradient/i);
+    assert.match(liveCssText, /\.sidebar-collapsed/);
+
+    // Verify SQLite data survived post-run edit
+    const recCheck = await apiJson(`/api/v1/projects/${pidA}/preview/app/api/records`);
+    assert.equal(recCheck.status, 200);
+    assert.ok(recCheck.data.records.some((r) => r.code === 'REC-LIVE-01'));
+
+    // Test 6: Inject a real JS syntax error -> "Fix the error in the application." heals it cleanly & serves valid JS
+    await apiJson(`/api/v1/projects/${pidA}/files`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'frontend/app.js',
+        content: `${js4}\nSYNTAX_ERROR(;`,
+      }),
+    });
+    const t6 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Fix the error in the application.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d6 = await pollTaskUntil(t6.data.task_id, (t) => t.status === 'completed', 25000);
+    assert.equal(d6.lifecycle_stage, 'COMPLETED');
+    const healedJs = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/preview/app/app.js`)).text();
+    assert.ok(!healedJs.includes('SYNTAX_ERROR(;'));
+
+    // Test 9a: Read-only EXPLAIN intent preserves files without mutating them
+    const beforeExplainFiles = await apiJson(`/api/v1/projects/${pidA}/files`);
+    const t9 = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidA,
+        original_task: 'Explain how this application works.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    const d9 = await pollTaskUntil(t9.data.task_id, (t) => t.status === 'completed', 20000);
+    assert.equal(d9.intent_analysis?.intentType, 'explain');
+    assert.ok(typeof d9.explanation === 'string' && d9.explanation.length > 20);
+    const afterExplainFiles = await apiJson(`/api/v1/projects/${pidA}/files`);
+    assert.equal(afterExplainFiles.data.length, beforeExplainFiles.data.length);
+
+    // Test 8: Project isolation — separate Project B edits do not leak into Project A
+    const projB = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Isolated Static Project', description: 'Tic-Tac-Toe isolation target' }),
+    });
+    const pidB = projB.data.project_id;
+    const tB = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pidB,
+        original_task: 'Build Tic-Tac-Toe web game',
+        execution_mode: 'autonomous',
+      }),
+    });
+    await pollTaskUntil(tB.data.task_id, (t) => t.status === 'completed', 20000);
+    const filesA = await apiJson(`/api/v1/projects/${pidA}/files`);
+    const filesB = await apiJson(`/api/v1/projects/${pidB}/files`);
+    assert.ok(!filesA.data.some((f) => f.name === 'index.html'));
+    assert.ok(filesB.data.some((f) => f.name === 'index.html'));
+
+    await apiJson(`/api/v1/projects/${pidA}/preview/stop`, { method: 'POST' });
+  });
 });
+
+
 

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from 'react-router-dom';
-import { API_PATHS, apiRequest } from '../services/api';
+import { API_PATHS, ArchitecturePreview, apiRequest } from '../services/api';
 import { formatDateTime, toList } from '../lib/backend-data';
 import { AgentTag, EmptyState, ErrorBanner, StatusBadge } from '../components/SharedUi';
 import { IconCheck, IconRotateCcw, IconX } from '../components/Icons';
@@ -15,6 +15,7 @@ interface ApprovalRecord {
   reason?: string;
   risk_level: string;
   details: string;
+  architecture_preview?: ArchitecturePreview | null;
   status: string;
   note?: string;
   created_at: number;
@@ -25,6 +26,7 @@ export function ApprovalsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const [modifyError, setModifyError] = useState<string | null>(null);
 
   const projectsQuery = useQuery({
     queryKey: ['projects'],
@@ -60,6 +62,24 @@ export function ApprovalsPage() {
       void queryClient.invalidateQueries({ queryKey: ['approvals'] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['debugging'] });
+    },
+  });
+
+  const modifyMutation = useMutation({
+    mutationFn: ({ approvalId, feedback }: { approvalId: string; feedback: string }) =>
+      apiRequest(API_PATHS.approvalsModify, {
+        method: 'POST',
+        body: JSON.stringify({ approval_id: approvalId, feedback }),
+      }),
+    onSuccess: (_res, vars) => {
+      setModifyError(null);
+      setNotes((prev) => ({ ...prev, [vars.approvalId]: '' }));
+      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-files'] });
+    },
+    onError: (err) => {
+      setModifyError(err instanceof Error ? err.message : 'Unable to apply modification feedback');
     },
   });
 
@@ -169,15 +189,48 @@ export function ApprovalsPage() {
                   <p className="text-xs text-slate-400">Task objective: {item.details}</p>
                 </div>
 
+                {item.architecture_preview ? (
+                  <details className="rounded border border-slate-800 bg-[#090D16] p-3 text-xs space-y-2" open>
+                    <summary className="cursor-pointer font-semibold text-teal-300">
+                      Architecture Review — {item.architecture_preview.architecture_style}
+                    </summary>
+                    <p className="text-slate-300">{item.architecture_preview.summary}</p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                      <div className="rounded border border-slate-800/80 bg-[#0B101B] p-2 space-y-1">
+                        <div className="text-[11px] font-semibold text-slate-400">Technology Choices</div>
+                        <div className="text-slate-300">Frontend: {item.architecture_preview.tech_stack.frontend}</div>
+                        <div className="text-slate-300">Backend: {item.architecture_preview.tech_stack.backend}</div>
+                        <div className="text-slate-300">Database: {item.architecture_preview.tech_stack.database}</div>
+                      </div>
+                      <div className="rounded border border-slate-800/80 bg-[#0B101B] p-2 space-y-1">
+                        <div className="text-[11px] font-semibold text-slate-400">Planned Folder Structure</div>
+                        <pre className="text-[11px] font-mono text-emerald-300 whitespace-pre-wrap max-h-28 overflow-y-auto">
+                          {item.architecture_preview.folder_structure.join('\n')}
+                        </pre>
+                      </div>
+                    </div>
+                    <div className="rounded border border-slate-800/80 bg-[#0B101B] p-2 space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-400">Architecture Diagram (Mermaid)</div>
+                      <pre className="text-[11px] font-mono text-sky-300 whitespace-pre-wrap max-h-32 overflow-y-auto">
+                        {item.architecture_preview.system_diagram}
+                      </pre>
+                    </div>
+                  </details>
+                ) : null}
+
+                {modifyError ? (
+                  <p className="text-xs text-rose-300">{modifyError}</p>
+                ) : null}
+
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-2 border-t border-slate-800/80">
                   <input
                     type="text"
                     value={notes[item.approval_id] || ''}
                     onChange={(e) => setNotes((prev) => ({ ...prev, [item.approval_id]: e.target.value }))}
-                    placeholder="Optional operator decision note…"
+                    placeholder="Decision note or requested architecture modification…"
                     className="flex-1 rounded bg-[#090D16] border border-slate-800 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
                   />
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
                       disabled={approveMutation.isPending}
@@ -192,6 +245,23 @@ export function ApprovalsPage() {
                       <IconCheck className="w-3.5 h-3.5" />
                       Approve
                     </button>
+                    {item.architecture_preview ? (
+                      <button
+                        type="button"
+                        disabled={modifyMutation.isPending}
+                        onClick={() => {
+                          const feedback = (notes[item.approval_id] || '').trim();
+                          if (!feedback) {
+                            setModifyError('Enter modification feedback in the input field before requesting updates.');
+                            return;
+                          }
+                          modifyMutation.mutate({ approvalId: item.approval_id, feedback });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 font-semibold text-xs"
+                      >
+                        Request Modifications
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={rejectMutation.isPending}

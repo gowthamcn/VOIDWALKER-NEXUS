@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { API_PATHS, apiRequest, streamTaskEvents } from '../services/api';
+import { API_PATHS, ArchitecturePreview, apiRequest, streamTaskEvents } from '../services/api';
 import { AGENT_LIST, formatDateTime, formatTimestamp, toList } from '../lib/backend-data';
 import { AgentPipelineBar, PipelineAgentState } from '../components/AgentPipelineBar';
 import { AgentTag, EmptyState, ErrorBanner, StatusBadge } from '../components/SharedUi';
@@ -26,9 +26,21 @@ interface TaskDetail {
   approval_id?: string | null;
   requires_approval?: boolean;
   simulate_failure?: boolean;
+  clarification_questions?: string[];
+  architecture_preview?: ArchitecturePreview | null;
+  architecture_review?: {
+    passed: boolean;
+    score: number;
+    checks: Array<{ name: string; passed: boolean; detail: string }>;
+    findings?: string[];
+  } | null;
   subtasks?: Subtask[];
   agent_activity?: Array<{ agent: string; status: string; output: string; confidence?: number; timestamp?: number }>;
   generated_files?: string[];
+  file_changes?: Array<{ path: string; action: 'created' | 'modified' | string }>;
+  verification_logs?: Array<{ step?: string; command?: string; status?: string; output?: string }>;
+  build_stage?: string;
+  stack_type?: string | null;
   retrieved_docs?: string[];
   retrieved_doc_details?: Array<{
     id: string;
@@ -43,6 +55,17 @@ interface TaskDetail {
     proposed_correction: string;
     confidence: number;
     retry_count: number;
+  } | null;
+  lifecycle_stage?: string;
+  progress_label?: string;
+  preview_url?: string | null;
+  preview_version?: number | null;
+  explanation?: string | null;
+  intent_analysis?: {
+    primaryIntent?: string;
+    intentType?: string;
+    targetFeature?: string;
+    classificationSource?: string;
   } | null;
   result?: string | null;
   error?: string | null;
@@ -74,15 +97,20 @@ export function TasksPage() {
         .filter((a) => AGENT_LIST.some((m) => m.id === a));
       if (valid.length > 0) return valid;
     }
-    return ['planner', 'researcher', 'architect', 'developer', 'tester', 'reviewer', 'memory'];
+    return ['planner', 'researcher', 'architect', 'developer', 'tester', 'debugger', 'reviewer', 'memory'];
   });
   const [requireApproval, setRequireApproval] = useState(false);
+  const [modifyFeedback, setModifyFeedback] = useState('');
+  const [modifyNotice, setModifyNotice] = useState<string | null>(null);
   const [submitNotice, setSubmitNotice] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() => searchParams.get('task'));
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
+    () => searchParams.get('task') || (typeof window !== 'undefined' ? window.localStorage.getItem('vw_selected_task_id') : null)
+  );
   const [statusFilter, setStatusFilter] = useState('all');
   const [historyProjectFilter, setHistoryProjectFilter] = useState('all');
+  const [showVerificationLogs, setShowVerificationLogs] = useState(false);
 
   useEffect(() => {
     const paramTask = searchParams.get('task');
@@ -152,11 +180,38 @@ export function TasksPage() {
   });
 
   useEffect(() => {
+    if (!selectedTaskId || typeof window === 'undefined') return;
+    window.localStorage.setItem('vw_selected_task_id', selectedTaskId);
+  }, [selectedTaskId]);
+
+  useEffect(() => {
     if (!activeSelectionId) return;
-    return streamTaskEvents(activeSelectionId, () => {
+    return streamTaskEvents(activeSelectionId, (evt) => {
       void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      if (
+        evt.type === 'file_generated' ||
+        evt.type === 'preview_updated' ||
+        evt.status === 'completed' ||
+        evt.type === 'approval_required' ||
+        evt.type === 'approval'
+      ) {
+        const targetProjId = typeof evt.project_id === 'string' ? evt.project_id : undefined;
+        if (targetProjId) {
+          void queryClient.invalidateQueries({ queryKey: ['project-files', targetProjId] });
+          void queryClient.invalidateQueries({ queryKey: ['project-folders', targetProjId] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-status', targetProjId] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-logs', targetProjId] });
+        } else {
+          void queryClient.invalidateQueries({ queryKey: ['project-files'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-folders'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-status'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-logs'] });
+        }
+        void queryClient.invalidateQueries({ queryKey: ['projects'] });
+        void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      }
     });
   }, [activeSelectionId, queryClient]);
 
@@ -178,6 +233,9 @@ export function TasksPage() {
       setFormError(null);
       setSubmitNotice(created.message || 'Task started. Track progress below.');
       setSelectedTaskId(created.task_id);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('vw_selected_task_id', created.task_id);
+      }
       setSearchParams({ task: created.task_id });
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
@@ -198,6 +256,9 @@ export function TasksPage() {
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
       void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      void queryClient.invalidateQueries({ queryKey: ['projects'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-files'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders'] });
     },
   });
 
@@ -211,6 +272,26 @@ export function TasksPage() {
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
       void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+    },
+  });
+
+  const modifyMutation = useMutation({
+    mutationFn: ({ taskId, approvalId, feedback }: { taskId: string; approvalId?: string | null; feedback: string }) =>
+      apiRequest(API_PATHS.approvalsModify, {
+        method: 'POST',
+        body: JSON.stringify({ task_id: taskId, approval_id: approvalId, feedback }),
+      }),
+    onSuccess: () => {
+      setModifyFeedback('');
+      setModifyNotice('Updated architecture documents in place per your feedback.');
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
+      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-files'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders'] });
+    },
+    onError: (err) => {
+      setModifyNotice(err instanceof Error ? err.message : 'Failed to apply modifications');
     },
   });
 
@@ -336,7 +417,7 @@ export function TasksPage() {
                 rows={4}
                 value={goal}
                 onChange={(e) => setGoal(e.target.value)}
-                placeholder="e.g. Build a Student Attendance Management System with teacher login, daily marking, SQLite storage, and tests"
+                placeholder="e.g. Build a REST API with validation and unit tests"
                 className="w-full rounded-md bg-[#090D16] border border-slate-800 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 leading-relaxed resize-y focus:outline-none focus:border-sky-500"
               />
             </div>
@@ -374,7 +455,7 @@ export function TasksPage() {
 
             {executionMode === 'autonomous' ? (
               <p className="text-xs text-slate-400">
-                Autonomous mode coordinates Planner, Researcher, Architect, Developer, Tester, Reviewer, and Memory automatically, invoking Debugger only if a failure occurs.
+                Autonomous mode selects and coordinates Planner, Researcher, Architect, Developer, Tester, Debugger, Reviewer, and Memory automatically—running diagnostics on every build and self-repairing verification failures.
               </p>
             ) : (
               <div className="space-y-2">
@@ -483,10 +564,20 @@ export function TasksPage() {
             {/* Subtasks & Metadata */}
             <section className="xl:col-span-5 rounded-lg border border-slate-800/90 bg-[#0F1623] p-5 space-y-4">
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
+                <div className="min-w-0 space-y-1">
                   <h3 className="text-sm font-semibold text-slate-100">{currentTask.original_task}</h3>
+                  {currentTask.progress_label ? (
+                    <p className="text-xs text-sky-300 font-medium">{currentTask.progress_label}</p>
+                  ) : null}
                 </div>
-                <StatusBadge status={currentTask.status} />
+                <div className="flex flex-col items-end gap-1 shrink-0">
+                  <StatusBadge status={currentTask.status} />
+                  {currentTask.lifecycle_stage ? (
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {currentTask.lifecycle_stage}
+                    </span>
+                  ) : null}
+                </div>
               </div>
 
               <dl className="grid grid-cols-2 gap-2 text-xs rounded border border-slate-800 bg-[#0B101B] p-3">
@@ -515,6 +606,27 @@ export function TasksPage() {
                   <dt className="text-[11px] text-slate-500">Updated</dt>
                   <dd className="font-mono tabular-nums text-slate-300">{formatDateTime(currentTask.updated_at)}</dd>
                 </div>
+                {currentTask.intent_analysis?.primaryIntent ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Detected Intent</dt>
+                    <dd className="font-mono text-teal-300 truncate">
+                      {currentTask.intent_analysis.primaryIntent}
+                      {currentTask.intent_analysis.targetFeature ? ` · ${currentTask.intent_analysis.targetFeature}` : ''}
+                    </dd>
+                  </div>
+                ) : null}
+                {currentTask.build_stage ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Build Stage</dt>
+                    <dd className="font-mono text-emerald-300">{currentTask.build_stage}</dd>
+                  </div>
+                ) : null}
+                {currentTask.stack_type ? (
+                  <div>
+                    <dt className="text-[11px] text-slate-500">Target Stack</dt>
+                    <dd className="font-mono text-slate-300">{currentTask.stack_type}</dd>
+                  </div>
+                ) : null}
               </dl>
 
               {currentTask.selected_agents && currentTask.selected_agents.length > 0 ? (
@@ -536,6 +648,51 @@ export function TasksPage() {
                   <p className="text-xs text-amber-200/85">
                     {currentTask.current_subtask || `Review gated step for ${projectLabelMap.get(currentTask.project_id) || currentTask.project_id}.`}
                   </p>
+                  {currentTask.architecture_preview ? (
+                    <div className="rounded border border-slate-800 bg-[#090D16] p-2.5 text-xs space-y-1.5">
+                      <div className="font-semibold text-teal-300">
+                        {currentTask.architecture_preview.architecture_style}
+                      </div>
+                      <div className="text-slate-300">
+                        <span className="text-slate-500">Stack:</span> {currentTask.architecture_preview.tech_stack.frontend} / {currentTask.architecture_preview.tech_stack.backend}
+                      </div>
+                      <div className="text-[11px] font-mono text-emerald-300 truncate">
+                        Folders: {currentTask.architecture_preview.folder_structure.slice(0, 6).join(', ')}
+                      </div>
+                    </div>
+                  ) : null}
+                  {currentTask.architecture_preview ? (
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={modifyFeedback}
+                        onChange={(e) => setModifyFeedback(e.target.value)}
+                        placeholder="Request architecture changes (e.g., use PostgreSQL or add RBAC)…"
+                        className="flex-1 rounded bg-[#090D16] border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={modifyMutation.isPending}
+                        onClick={() => {
+                          if (!modifyFeedback.trim()) {
+                            setModifyNotice('Enter feedback before requesting modifications.');
+                            return;
+                          }
+                          modifyMutation.mutate({
+                            taskId: currentTask.task_id,
+                            approvalId: currentTask.approval_id,
+                            feedback: modifyFeedback.trim(),
+                          });
+                        }}
+                        className="px-2.5 py-1.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 font-semibold text-xs shrink-0"
+                      >
+                        Request Modifications
+                      </button>
+                    </div>
+                  ) : null}
+                  {modifyNotice ? (
+                    <p className="text-[11px] text-amber-200">{modifyNotice}</p>
+                  ) : null}
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
@@ -663,6 +820,35 @@ export function TasksPage() {
                 )}
               </div>
 
+              {currentTask.clarification_questions && currentTask.clarification_questions.length > 0 ? (
+                <div className="rounded-md border border-sky-500/30 bg-sky-500/5 p-3 space-y-1">
+                  <span className="text-xs font-semibold text-sky-300 block">Clarification Recommended</span>
+                  <ul className="list-disc pl-4 space-y-0.5 text-xs text-slate-300">
+                    {currentTask.clarification_questions.map((q, i) => (
+                      <li key={i}>{q}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {currentTask.architecture_review ? (
+                <div className="rounded-md border border-teal-500/30 bg-teal-500/5 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-teal-300">Architecture Quality Review</span>
+                    <span className="text-xs font-mono text-emerald-300">
+                      {currentTask.architecture_review.score}% Passed
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] text-slate-300">
+                    {currentTask.architecture_review.checks.map((c) => (
+                      <div key={c.name} className="truncate">
+                        {c.passed ? '✓' : '✗'} {c.name}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
               {currentTask.diagnosis ? (
                 <div className="rounded-md border border-rose-500/30 bg-rose-500/5 p-3 space-y-1">
                   <div className="flex items-center justify-between gap-2">
@@ -721,40 +907,120 @@ export function TasksPage() {
                 </div>
               ) : null}
 
-              {(currentTask.generated_files || []).length > 0 ? (
-                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs text-slate-400">Generated files:</span>
-                    {currentTask.generated_files!.map((f) => (
+              {(currentTask.verification_logs || []).length > 0 ? (
+                <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-300">
+                      Verification Checks ({currentTask.verification_logs!.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowVerificationLogs((v) => !v)}
+                      className="text-xs text-sky-400 hover:underline"
+                    >
+                      {showVerificationLogs ? 'Hide Details' : 'Inspect Logs'}
+                    </button>
+                  </div>
+                  {showVerificationLogs ? (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                      {currentTask.verification_logs!.map((log, i) => (
+                        <div
+                          key={i}
+                          className="rounded border border-slate-800 bg-[#090D16] px-2.5 py-1.5 text-[11px] font-mono space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-slate-200">{log.step || log.command || `check_${i + 1}`}</span>
+                            <span className={log.status === 'failed' ? 'text-rose-400' : 'text-emerald-400'}>
+                              {log.status || 'ok'}
+                            </span>
+                          </div>
+                          {log.output ? <p className="text-slate-400 whitespace-pre-wrap break-words">{log.output}</p> : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {((currentTask.file_changes || []).length > 0 || (currentTask.generated_files || []).length > 0) ? (
+                <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                  {(currentTask.file_changes || []).length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-slate-400">File changes:</span>
+                      {currentTask.file_changes!.map((fc) => (
+                        <button
+                          key={`${fc.action}-${fc.path}`}
+                          type="button"
+                          onClick={() =>
+                            navigate(
+                              `/projects?project=${encodeURIComponent(currentTask.project_id)}&file=${encodeURIComponent(fc.path)}`
+                            )
+                          }
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
+                            fc.action === 'modified'
+                              ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30'
+                              : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30'
+                          }`}
+                        >
+                          {fc.action === 'modified' ? '~' : '+'} {fc.path}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                  {(currentTask.generated_files || []).length > 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs text-slate-400">Workspace files:</span>
+                        {currentTask.generated_files!.map((f) => (
+                          <button
+                            key={f}
+                            type="button"
+                            onClick={() =>
+                              navigate(
+                                `/projects?project=${encodeURIComponent(currentTask.project_id)}&file=${encodeURIComponent(f)}`
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-xs font-mono text-emerald-300 transition-colors"
+                          >
+                            {f}
+                          </button>
+                        ))}
+                      </div>
                       <button
-                        key={f}
                         type="button"
                         onClick={() =>
-                          navigate(
-                            `/projects?project=${encodeURIComponent(currentTask.project_id)}&file=${encodeURIComponent(f)}`
-                          )
+                          navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}`)
                         }
-                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-xs font-mono text-emerald-300 transition-colors"
+                        className="text-xs text-sky-400 hover:underline"
                       >
-                        {f}
+                        Inspect in Projects
                       </button>
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}`)
-                    }
-                    className="text-xs text-sky-400 hover:underline"
-                  >
-                    Inspect in Projects
-                  </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {currentTask.explanation ? (
+                <div className="rounded border border-sky-500/25 bg-sky-500/5 px-3 py-2.5 text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {currentTask.explanation}
                 </div>
               ) : null}
 
               {currentTask.result ? (
-                <div className="rounded border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 font-mono">
-                  {currentTask.result}
+                <div className="rounded border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 font-mono flex flex-wrap items-center justify-between gap-2">
+                  <span>{currentTask.result}</span>
+                  {(currentTask.preview_url || (currentTask.status === 'completed' && (currentTask.generated_files || []).some((f) => f.endsWith('.html')))) ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}&preview=1`)
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-sans font-semibold text-xs whitespace-nowrap"
+                    >
+                      <IconPlay className="w-3 h-3" />
+                      Open Live Preview
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -818,8 +1084,12 @@ export function TasksPage() {
         ) : filteredTasks.length === 0 ? (
           <div className="p-6">
             <EmptyState
-              title="No matching tasks"
-              description="Submit a task above or clear the project/status filters."
+              title={tasks.length === 0 ? 'No tasks available.' : 'No matching tasks'}
+              description={
+                tasks.length === 0
+                  ? 'Create a project and submit a task above to start execution.'
+                  : 'Submit a task above or clear the project/status filters.'
+              }
             />
           </div>
         ) : (

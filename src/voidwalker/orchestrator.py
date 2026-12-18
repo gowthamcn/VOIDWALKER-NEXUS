@@ -69,6 +69,8 @@ class VoidwalkerOrchestrator:
         self.handoffs: list[dict[str, Any]] = []
         self.preview_sessions: dict[str, dict[str, Any]] = {}
         self._sse_lock = threading.Lock()
+        self._run_lock = threading.Lock()
+        self._running_task_ids: set[str] = set()
         self._global_subscribers: set[queue.Queue[dict[str, Any]]] = set()
         self._task_subscribers: dict[str, set[queue.Queue[dict[str, Any]]]] = {}
         self.agent_states: dict[str, dict[str, Any]] = {
@@ -92,19 +94,31 @@ class VoidwalkerOrchestrator:
         """Build real LangGraph StateGraph wiring all 8 specialized agents and conditional edges."""
         builder = StateGraph(GraphExecutionState)
 
+        def _mark_subtask_skipped(state: GraphExecutionState, agent_id: str) -> None:
+            task = self.db.get_task(state["task_id"])
+            subtasks = state.get("shared_state", {}).get("subtasks") or (task.get("subtasks") if task else None) or []
+            changed = False
+            for st in subtasks:
+                if st.get("agent") == agent_id and st.get("status") == "pending":
+                    st["status"] = "skipped"
+                    changed = True
+            if changed and task:
+                task["subtasks"] = subtasks
+                self.db.save_task(task)
+
         def make_node(agent_id: str):
             def _node(state: GraphExecutionState) -> GraphExecutionState:
                 task = self.db.get_task(state["task_id"])
                 if not task or task["status"] in ("cancelled", "failed"):
                     return {**state, "halted": True}
+                started_at = float(state["shared_state"].get("_started_at", 0.0) or 0.0)
+                timeout_budget = max(15.0, float(self.settings.request_timeout) * 4.0)
+                if started_at and (time.monotonic() - started_at) > timeout_budget:
+                    self._fail_task_safely(task["task_id"], agent_id, f"Task exceeded execution timeout ({int(timeout_budget)}s)")
+                    return {**state, "halted": True}
                 selected = state.get("selected_agents") or list(CANONICAL_AGENT_ORDER)
                 if agent_id not in selected:
-                    return state
-                if (
-                    agent_id == "debugger"
-                    and task["execution_mode"] == ExecutionMode.AUTONOMOUS.value
-                    and not state["shared_state"].get("needs_debugger")
-                ):
+                    _mark_subtask_skipped(state, agent_id)
                     return state
                 step_result = self._execute_single_stage(task, agent_id, state["shared_state"], state.get("retries", 0))
                 return {
@@ -123,28 +137,78 @@ class VoidwalkerOrchestrator:
         builder.add_edge("researcher", "architect")
 
         def after_architect(state: GraphExecutionState) -> str:
-            return END if state.get("halted") else "developer"
+            if state.get("halted"):
+                return END
+            selected = state.get("selected_agents") or list(CANONICAL_AGENT_ORDER)
+            if "developer" in selected or "tester" in selected:
+                return "developer"
+            if "reviewer" in selected:
+                return "reviewer"
+            if "memory" in selected:
+                return "memory"
+            return END
 
-        builder.add_conditional_edges("architect", after_architect, {"developer": "developer", END: END})
+        builder.add_conditional_edges(
+            "architect",
+            after_architect,
+            {"developer": "developer", "reviewer": "reviewer", "memory": "memory", END: END},
+        )
 
         def after_developer(state: GraphExecutionState) -> str:
-            return END if state.get("halted") else "tester"
+            if state.get("halted"):
+                return END
+            selected = state.get("selected_agents") or list(CANONICAL_AGENT_ORDER)
+            if "tester" in selected or state["shared_state"].get("needs_debugger"):
+                return "tester"
+            if "reviewer" in selected:
+                return "reviewer"
+            if "memory" in selected:
+                return "memory"
+            return END
 
-        builder.add_conditional_edges("developer", after_developer, {"tester": "tester", END: END})
+        builder.add_conditional_edges(
+            "developer",
+            after_developer,
+            {"tester": "tester", "reviewer": "reviewer", "memory": "memory", END: END},
+        )
 
         def after_tester(state: GraphExecutionState) -> str:
             if state.get("halted"):
                 return END
-            if state["shared_state"].get("needs_debugger"):
+            selected = state.get("selected_agents") or list(CANONICAL_AGENT_ORDER)
+            if state["shared_state"].get("needs_debugger") or "debugger" in selected:
                 return "debugger"
-            return "reviewer"
+            if "reviewer" in selected:
+                return "reviewer"
+            if "memory" in selected:
+                return "memory"
+            return END
 
         builder.add_conditional_edges(
             "tester",
             after_tester,
-            {"debugger": "debugger", "reviewer": "reviewer", END: END},
+            {"debugger": "debugger", "reviewer": "reviewer", "memory": "memory", END: END},
         )
-        builder.add_edge("debugger", "developer")
+
+        def after_debugger(state: GraphExecutionState) -> str:
+            if state.get("halted"):
+                return END
+            if state["shared_state"].get("apply_debugger_patch"):
+                state["shared_state"]["apply_debugger_patch"] = False
+                state["shared_state"]["debugger_patched_in_retry"] = True
+                return "developer"
+            selected = state.get("selected_agents") or list(CANONICAL_AGENT_ORDER)
+            if "reviewer" in selected:
+                return "reviewer"
+            if "memory" in selected:
+                return "memory"
+            return END
+
+        builder.add_conditional_edges(
+            "debugger",
+            after_debugger,
+            {"developer": "developer", "reviewer": "reviewer", "memory": "memory", END: END},
+        )
         builder.add_edge("reviewer", "memory")
         builder.add_edge("memory", END)
         return builder.compile()
@@ -214,6 +278,19 @@ class VoidwalkerOrchestrator:
         self.preview_sessions.pop(project_id, None)
         self.workspace.delete_project_dir(project_id)
         self.db.permanent_delete_project(project_id)
+
+    def create_folder(self, project_id: str, folder_path: str) -> list[str]:
+        proj = self.db.get_project(project_id)
+        if not proj or proj.get("deleted_at") is not None:
+            raise NotFoundError(f"Active project not found: {project_id}")
+        self.workspace.ensure_folder(project_id, folder_path)
+        return self.workspace.list_folders(project_id)
+
+    def list_folders(self, project_id: str) -> list[str]:
+        proj = self.db.get_project(project_id)
+        if not proj or proj.get("deleted_at") is not None:
+            raise NotFoundError(f"Active project not found: {project_id}")
+        return self.workspace.list_folders(project_id)
 
     @staticmethod
     def safe_zip_filename(label: str, project_id: str) -> str:
@@ -319,13 +396,27 @@ class VoidwalkerOrchestrator:
         self,
         execution_mode: str,
         selected_agents: list[str] | None,
+        goal: str = "",
+        simulate_failure: bool = False,
+        project_label: str = "",
+        project_description: str = "",
+        existing_files: list[str] | None = None,
     ) -> tuple[str, list[str]]:
+        from .architecture_generator import classify_task_intent
+
         mode = (execution_mode or ExecutionMode.AUTONOMOUS.value).strip().lower()
         if mode not in (ExecutionMode.AUTONOMOUS.value, ExecutionMode.MANUAL.value):
             raise ValidationError(f"Unsupported execution_mode: {execution_mode!r}")
 
         if mode == ExecutionMode.AUTONOMOUS.value:
-            return mode, list(CANONICAL_AGENT_ORDER)
+            intent = classify_task_intent(
+                goal,
+                project_label=project_label,
+                project_description=project_description,
+                existing_files=existing_files,
+                simulate_failure=simulate_failure,
+            )
+            return mode, intent["selected_agents"]
 
         if not selected_agents:
             raise ValidationError("Manual mode requires at least one selected agent")
@@ -335,6 +426,38 @@ class VoidwalkerOrchestrator:
             raise ValidationError(f"Unknown agent(s): {', '.join(invalid)}")
         ordered = [a for a in CANONICAL_AGENT_ORDER if a in normalized]
         return mode, ordered
+
+    def _fail_task_safely(self, task_id: str, agent_id: str | None, error_msg: str) -> None:
+        now = time.time()
+        task = self.db.get_task(task_id)
+        if not task or task["status"] in ("cancelled", "failed", "completed"):
+            return
+        task["status"] = "failed"
+        task["active_agent"] = None
+        task["error"] = error_msg
+        task["current_subtask"] = f"Stopped safely at {agent_id or 'orchestrator'}"
+        task["updated_at"] = now
+        self.active_agent = None
+        self.active_task_id = None
+        if agent_id and agent_id in self.agent_states:
+            self.agent_states[agent_id]["errors"] += 1
+            self.agent_states[agent_id]["status"] = AgentStatus.FAILED.value
+            self.agent_states[agent_id]["active_task_id"] = None
+        self.db.save_failure(
+            {
+                "id": f"fail_{uuid.uuid4().hex[:8]}",
+                "task_id": task_id,
+                "project_id": task["project_id"],
+                "agent": agent_id or "orchestrator",
+                "error": error_msg,
+                "retry_count": 0,
+                "resolved": False,
+                "timestamp": now,
+            }
+        )
+        self.db.save_task(task)
+        self._record_event(task_id, task["project_id"], "error", agent_id or "system", "Task execution failed", error_msg)
+        self._publish_sse(task_id, {"type": "status_update", "task_id": task_id, "status": "failed", "error": error_msg})
 
     def submit_and_run_task(
         self,
@@ -354,7 +477,16 @@ class VoidwalkerOrchestrator:
         if not proj or proj.get("deleted_at") is not None:
             raise NotFoundError(f"Active project not found: {project_id}")
 
-        mode, agents_to_run = self.resolve_agents(execution_mode, selected_agents)
+        existing_files = [f["name"] for f in self.workspace.list_files(project_id)]
+        mode, agents_to_run = self.resolve_agents(
+            execution_mode,
+            selected_agents,
+            goal=cleaned_goal,
+            simulate_failure=simulate_failure,
+            project_label=proj.get("label", ""),
+            project_description=proj.get("description", ""),
+            existing_files=existing_files,
+        )
         needs_approval = bool(require_approval or SENSITIVE_KEYWORDS.search(cleaned_goal))
 
         now = time.time()
@@ -374,6 +506,10 @@ class VoidwalkerOrchestrator:
             "subtasks": [],
             "agent_activity": [],
             "generated_files": [],
+            "file_changes": [],
+            "verification_logs": [],
+            "build_stage": "Planning",
+            "stack_type": None,
             "retrieved_docs": [],
             "diagnosis": None,
             "result": None,
@@ -396,37 +532,60 @@ class VoidwalkerOrchestrator:
         self._record_event(task["task_id"], project_id, "task_submitted", agents_to_run[0], "Task submitted", cleaned_goal)
         self._publish_sse(task["task_id"], {"type": "status_update", "task_id": task["task_id"], "status": "pending"})
 
+        initial_shared = {
+            "project_label": proj.get("label", ""),
+            "project_description": proj.get("description", ""),
+            "_started_at": time.monotonic(),
+        }
+
         if background:
             worker = threading.Thread(
                 target=self._run_workflow_for_task,
-                args=(task["task_id"], 0, {}),
+                args=(task["task_id"], 0, initial_shared),
                 daemon=True,
             )
             worker.start()
             return task
 
-        return self._run_pipeline(task, start_index=0, shared_state={})
+        self._run_workflow_for_task(task["task_id"], 0, initial_shared)
+        return self.db.get_task(task["task_id"]) or task
 
     def _run_workflow_for_task(self, task_id: str, start_index: int, shared_state: dict[str, Any]) -> None:
-        task = self.db.get_task(task_id)
-        if not task:
-            return
-        if self._compiled_graph is not None and start_index == 0 and task["execution_mode"] == ExecutionMode.AUTONOMOUS.value:
-            final_state = self._compiled_graph.invoke(
-                {
-                    "task_id": task_id,
-                    "shared_state": shared_state,
-                    "selected_agents": task["selected_agents"],
-                    "current_index": 0,
-                    "retries": 0,
-                    "halted": False,
-                }
-            )
-            refreshed = self.db.get_task(task_id)
-            if refreshed and not final_state.get("halted") and refreshed["status"] not in ("completed", "failed", "cancelled", "awaiting_approval"):
-                self._finalize_completed(refreshed)
-            return
-        self._run_pipeline(task, start_index=start_index, shared_state=shared_state)
+        with self._run_lock:
+            if task_id in self._running_task_ids:
+                return
+            self._running_task_ids.add(task_id)
+
+        try:
+            task = self.db.get_task(task_id)
+            if not task:
+                return
+            proj = self.db.get_project(task["project_id"])
+            shared_state.setdefault("project_label", proj.get("label", "") if proj else "")
+            shared_state.setdefault("project_description", proj.get("description", "") if proj else "")
+            shared_state.setdefault("_started_at", time.monotonic())
+
+            if self._compiled_graph is not None and start_index == 0 and task["execution_mode"] == ExecutionMode.AUTONOMOUS.value:
+                final_state = self._compiled_graph.invoke(
+                    {
+                        "task_id": task_id,
+                        "shared_state": shared_state,
+                        "selected_agents": task["selected_agents"],
+                        "current_index": 0,
+                        "retries": 0,
+                        "halted": False,
+                    }
+                )
+                refreshed = self.db.get_task(task_id)
+                if refreshed and not final_state.get("halted") and refreshed["status"] not in ("completed", "failed", "cancelled", "awaiting_approval"):
+                    self._finalize_completed(refreshed)
+                return
+            self._run_pipeline(task, start_index=start_index, shared_state=shared_state)
+        except Exception as exc:
+            self._fail_task_safely(task_id, self.active_agent, f"Unhandled execution error: {exc}")
+        finally:
+            with self._run_lock:
+                self._running_task_ids.discard(task_id)
 
     def _execute_single_stage(
         self,
@@ -491,11 +650,22 @@ class VoidwalkerOrchestrator:
             self._record_event(task["task_id"], task["project_id"], "agent_switch", agent_id, f"Switched to {agent_id}", handoff["reason"])
             self._publish_sse(task["task_id"], {"type": "agent_switch", "task_id": task["task_id"], "from_agent": prev, "to_agent": agent_id})
 
+        stage_labels = {
+            "planner": "Planning",
+            "researcher": "Researching",
+            "architect": "Designing",
+            "developer": "Building",
+            "tester": "Verifying",
+            "debugger": "Self-Healing",
+            "reviewer": "Reviewing",
+            "memory": "Indexing Memory",
+        }
         self.agent_states[agent_id]["status"] = AgentStatus.RUNNING.value
         self.agent_states[agent_id]["active_task_id"] = task["task_id"]
         self.agent_states[agent_id]["runs"] += 1
         task["status"] = "running"
         task["active_agent"] = agent_id
+        task["build_stage"] = stage_labels.get(agent_id, agent_id.title())
         task["current_subtask"] = f"Running {agent_id}"
         self.db.save_task(task)
 
@@ -524,7 +694,37 @@ class VoidwalkerOrchestrator:
         )
         if "subtasks" in shared_state:
             task["subtasks"] = shared_state["subtasks"]
-        task["generated_files"] = shared_state.get("generated_files", task["generated_files"])
+        prev_files = list(task.get("generated_files") or [])
+        task["generated_files"] = shared_state.get("generated_files", prev_files)
+        if shared_state.get("verification_logs"):
+            task["verification_logs"] = shared_state["verification_logs"]
+        if task["generated_files"] != prev_files:
+            existing_changes = {fc.get("path"): fc for fc in (task.get("file_changes") or []) if isinstance(fc, dict)}
+            for fp in task["generated_files"]:
+                if fp not in existing_changes:
+                    existing_changes[fp] = {"path": fp, "action": "modified" if fp in prev_files else "created"}
+            task["file_changes"] = list(existing_changes.values())
+        if task["generated_files"] and (agent_id in ("architect", "developer", "tester") or task["generated_files"] != prev_files):
+            if agent_id in ("architect", "developer"):
+                self._record_event(
+                    task["task_id"],
+                    task["project_id"],
+                    "file_generated",
+                    agent_id,
+                    f"Generated {len(task['generated_files'])} workspace file(s)",
+                    ", ".join(task["generated_files"]),
+                )
+            self._publish_sse(
+                task["task_id"],
+                {
+                    "type": "file_generated",
+                    "task_id": task["task_id"],
+                    "project_id": task["project_id"],
+                    "files": task["generated_files"],
+                    "file_changes": task.get("file_changes", []),
+                    "active_agent": agent_id,
+                },
+            )
         task["retrieved_docs"] = shared_state.get("retrieved_docs", task["retrieved_docs"])
         if "diagnosis" in shared_state:
             task["diagnosis"] = shared_state["diagnosis"]
@@ -580,10 +780,15 @@ class VoidwalkerOrchestrator:
                 }
             )
             self.db.mark_task_failures_resolved(task["task_id"])
+            if shared_state.get("needs_debugger"):
+                shared_state["apply_debugger_patch"] = True
             shared_state["needs_debugger"] = False
 
         self.agent_states[agent_id]["successes"] += 1
         self.agent_states[agent_id]["status"] = AgentStatus.COMPLETED.value
+        for st in task.get("subtasks") or []:
+            if st.get("agent") == agent_id:
+                st["status"] = "completed"
         task["updated_at"] = now
         self.db.save_task(task)
         return {"halted": False, "retries": retries, "retry_tester": False}
@@ -597,21 +802,18 @@ class VoidwalkerOrchestrator:
         agents_to_run: list[str] = task["selected_agents"]
         retries = 0
         idx = start_index
+        started_at = float(shared_state.get("_started_at") or time.monotonic())
+        timeout_budget = max(15.0, float(self.settings.request_timeout) * 4.0)
 
         while idx < len(agents_to_run):
             fresh = self.db.get_task(task["task_id"])
             if fresh and fresh["status"] == "cancelled":
                 return fresh
+            if (time.monotonic() - started_at) > timeout_budget:
+                self._fail_task_safely(task["task_id"], agents_to_run[idx], f"Task exceeded execution timeout ({int(timeout_budget)}s)")
+                return self.db.get_task(task["task_id"]) or task
 
             agent_id = agents_to_run[idx]
-            if (
-                agent_id == "debugger"
-                and task["execution_mode"] == ExecutionMode.AUTONOMOUS.value
-                and not shared_state.get("needs_debugger")
-            ):
-                idx += 1
-                continue
-
             step = self._execute_single_stage(task, agent_id, shared_state, retries)
             retries = step["retries"]
             if step["halted"]:
@@ -668,6 +870,7 @@ class VoidwalkerOrchestrator:
                     )
                     task["generated_files"] = shared_state.get("generated_files", task["generated_files"])
                 shared_state["needs_debugger"] = False
+                shared_state["debugger_patched_in_retry"] = True
                 continue
 
             idx += 1
@@ -679,6 +882,7 @@ class VoidwalkerOrchestrator:
         agents_to_run = task["selected_agents"]
         task["status"] = "completed"
         task["active_agent"] = None
+        task["build_stage"] = "Completed"
         task["current_subtask"] = "Completed"
         task["result"] = f"Completed ({task['execution_mode']} mode) using {', '.join(agents_to_run)}."
         task["updated_at"] = now
@@ -697,7 +901,18 @@ class VoidwalkerOrchestrator:
             }
         )
         self._record_event(task["task_id"], task["project_id"], "task_completed", agents_to_run[-1], "Task completed", task["result"])
-        self._publish_sse(task["task_id"], {"type": "status_update", "task_id": task["task_id"], "status": "completed", "result": task["result"]})
+        self._publish_sse(
+            task["task_id"],
+            {
+                "type": "status_update",
+                "task_id": task["task_id"],
+                "status": "completed",
+                "build_stage": "Completed",
+                "file_changes": task.get("file_changes", []),
+                "verification_logs": task.get("verification_logs", []),
+                "result": task["result"],
+            },
+        )
         return task
 
     def cancel_task(self, task_id: str) -> dict[str, Any]:
@@ -726,29 +941,37 @@ class VoidwalkerOrchestrator:
         task = self.db.get_task(task_id)
         if not task:
             raise NotFoundError(f"Task not found: {task_id}")
+        with self._run_lock:
+            if task_id in self._running_task_ids:
+                raise ValidationError("Task is already executing")
         if task["status"] not in ("failed", "cancelled"):
             raise ValidationError("Only failed or cancelled tasks can be retried")
         now = time.time()
         task["status"] = "pending"
         task["active_agent"] = task["selected_agents"][0]
+        task["build_stage"] = "Planning"
         task["current_subtask"] = "Re-queued for execution"
         task["approval_id"] = None
         task["agent_activity"] = []
         task["generated_files"] = []
+        task["file_changes"] = []
+        task["verification_logs"] = []
         task["retrieved_docs"] = []
         task["diagnosis"] = None
         task["error"] = None
         task["result"] = None
         task["updated_at"] = now
         self.db.save_task(task)
+        initial_shared = {"_started_at": time.monotonic()}
         if background:
             threading.Thread(
                 target=self._run_workflow_for_task,
-                args=(task_id, 0, {}),
+                args=(task_id, 0, initial_shared),
                 daemon=True,
             ).start()
             return task
-        return self._run_pipeline(task, start_index=0, shared_state={})
+        self._run_workflow_for_task(task_id, 0, initial_shared)
+        return self.db.get_task(task_id) or task
 
     def resolve_approval(
         self,
@@ -777,20 +1000,24 @@ class VoidwalkerOrchestrator:
                 agents = task["selected_agents"]
                 start_idx = agents.index(approval["agent"]) if approval["agent"] in agents else 0
                 self._record_event(task["task_id"], task["project_id"], "approval", approval["agent"], "Approval granted", approval["note"])
+                proj = self.db.get_project(task["project_id"])
                 shared = {
                     "approval_granted": True,
                     "subtasks": task.get("subtasks", []),
                     "generated_files": task.get("generated_files", []),
                     "retrieved_docs": task.get("retrieved_docs", []),
+                    "project_label": proj.get("label", "") if proj else "",
+                    "project_description": proj.get("description", "") if proj else "",
+                    "_started_at": time.monotonic(),
                 }
                 if background:
                     threading.Thread(
-                        target=self._run_pipeline,
-                        args=(task, start_idx, shared),
+                        target=self._run_workflow_for_task,
+                        args=(task["task_id"], start_idx, shared),
                         daemon=True,
                     ).start()
                 else:
-                    self._run_pipeline(task, start_index=start_idx, shared_state=shared)
+                    self._run_workflow_for_task(task["task_id"], start_idx, shared)
             else:
                 task["status"] = "failed"
                 task["active_agent"] = None

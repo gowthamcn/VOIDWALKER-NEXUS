@@ -28,10 +28,15 @@ export const API_PATHS = {
     `/api/v1/projects/${encodeURIComponent(projectId)}/preview/stop`,
   projectPreviewRestart: (projectId: string) =>
     `/api/v1/projects/${encodeURIComponent(projectId)}/preview/restart`,
+  projectPreviewLogs: (projectId: string) =>
+    `/api/v1/projects/${encodeURIComponent(projectId)}/preview/logs`,
   projectPreviewApp: (projectId: string, cacheBust?: number) =>
     `/api/v1/projects/${encodeURIComponent(projectId)}/preview/app/${cacheBust ? `?v=${cacheBust}` : ''}`,
+  projectFolders: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/folders`,
+  projectFolderCreate: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/folders`,
   projectFiles: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/files`,
   projectFileSave: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/files`,
+  projectFileRename: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/files/rename`,
   projectFileContent: (projectId: string, filename: string, download = false) =>
     `/api/v1/projects/${encodeURIComponent(projectId)}/files/${encodeWorkspaceFilePath(filename)}${download ? '?download=1' : ''}`,
   projectFileDelete: (projectId: string, filename: string) =>
@@ -45,6 +50,7 @@ export const API_PATHS = {
   timeline: '/api/v1/timeline',
   approvals: '/api/v1/approvals',
   approvalsApprove: '/api/v1/approvals/approve',
+  approvalsModify: '/api/v1/approvals/modify',
   approvalsReject: '/api/v1/approvals/reject',
   debugging: '/api/v1/debugging',
   memory: '/api/v1/memory',
@@ -54,6 +60,27 @@ export const API_PATHS = {
   sseGlobal: '/api/v1/sse',
   sseTask: (taskId: string) => `/api/v1/sse/${encodeURIComponent(taskId)}`,
 };
+
+export interface ArchitecturePreview {
+  project_id: string;
+  title: string;
+  architecture_style: string;
+  summary: string;
+  tech_stack: {
+    frontend: string;
+    backend: string;
+    database: string;
+    testing: string;
+    deployment?: string;
+  };
+  needs_backend_api: boolean;
+  needs_database: boolean;
+  system_diagram: string;
+  er_diagram?: string;
+  folder_structure: string[];
+  doc_files: string[];
+  modification_feedback?: string | null;
+}
 
 export async function apiRequest<T = unknown>(
   path: string,
@@ -131,12 +158,20 @@ export async function apiRequest<T = unknown>(
   }
 }
 
+export interface PreviewLogEntry {
+  timestamp?: string | number;
+  stream?: string;
+  message?: string;
+}
+
 export interface PreviewStatusResponse {
   project_id: string;
   project_name: string;
   status: 'running' | 'stopped';
   supported: boolean;
-  project_type: 'static_html' | 'unsupported' | string;
+  project_type: 'static_html' | 'node_fullstack' | 'unsupported' | string;
+  stack_type?: string;
+  port?: number | null;
   entry_file: string;
   entry_exists: boolean;
   static_file_count: number;
@@ -145,6 +180,11 @@ export interface PreviewStatusResponse {
   started_at?: number | null;
   stopped_at?: number | null;
   restart_count?: number;
+  preview_version?: number;
+  last_synced_version?: number;
+  preview_needs_reload?: boolean;
+  last_workspace_change_at?: number | null;
+  runtime_logs?: PreviewLogEntry[];
 }
 
 function sanitizeZipFilename(label?: string, fallbackId?: string): string {
@@ -224,6 +264,9 @@ export interface StreamEventPayload {
   to_agent?: string;
   subtask?: string;
   current_subtask?: string;
+  lifecycle_stage?: string;
+  progress_label?: string;
+  preview_version?: number;
   [key: string]: unknown;
 }
 

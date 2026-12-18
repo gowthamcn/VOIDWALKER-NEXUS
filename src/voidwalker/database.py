@@ -48,10 +48,15 @@ class MemoryDB:
                 active_agent TEXT,
                 current_subtask TEXT NOT NULL DEFAULT '',
                 requires_approval INTEGER NOT NULL DEFAULT 0,
+                simulate_failure INTEGER NOT NULL DEFAULT 0,
                 approval_id TEXT,
                 subtasks TEXT NOT NULL DEFAULT '[]',
                 agent_activity TEXT NOT NULL DEFAULT '[]',
                 generated_files TEXT NOT NULL DEFAULT '[]',
+                file_changes TEXT NOT NULL DEFAULT '[]',
+                verification_logs TEXT NOT NULL DEFAULT '[]',
+                build_stage TEXT NOT NULL DEFAULT 'Planning',
+                stack_type TEXT,
                 retrieved_docs TEXT NOT NULL DEFAULT '[]',
                 diagnosis TEXT,
                 result TEXT,
@@ -131,6 +136,18 @@ class MemoryDB:
             );
             """
         )
+        self._conn.commit()
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "simulate_failure" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN simulate_failure INTEGER NOT NULL DEFAULT 0")
+        if "build_stage" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN build_stage TEXT NOT NULL DEFAULT 'Planning'")
+        if "stack_type" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN stack_type TEXT")
+        if "file_changes" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN file_changes TEXT NOT NULL DEFAULT '[]'")
+        if "verification_logs" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN verification_logs TEXT NOT NULL DEFAULT '[]'")
         self._conn.commit()
 
     def _recover_interrupted_tasks(self) -> None:
@@ -245,19 +262,25 @@ class MemoryDB:
                 """
                 INSERT INTO tasks (
                     task_id, project_id, user_id, original_task, execution_mode, selected_agents,
-                    status, active_agent, current_subtask, requires_approval, approval_id,
-                    subtasks, agent_activity, generated_files, retrieved_docs, diagnosis,
+                    status, active_agent, current_subtask, requires_approval, simulate_failure, approval_id,
+                    subtasks, agent_activity, generated_files, file_changes, verification_logs,
+                    build_stage, stack_type, retrieved_docs, diagnosis,
                     result, error, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status = excluded.status,
                     active_agent = excluded.active_agent,
                     current_subtask = excluded.current_subtask,
+                    simulate_failure = excluded.simulate_failure,
                     approval_id = excluded.approval_id,
                     subtasks = excluded.subtasks,
                     agent_activity = excluded.agent_activity,
                     generated_files = excluded.generated_files,
+                    file_changes = excluded.file_changes,
+                    verification_logs = excluded.verification_logs,
+                    build_stage = excluded.build_stage,
+                    stack_type = excluded.stack_type,
                     retrieved_docs = excluded.retrieved_docs,
                     diagnosis = excluded.diagnosis,
                     result = excluded.result,
@@ -275,10 +298,15 @@ class MemoryDB:
                     task.get("active_agent"),
                     task.get("current_subtask", ""),
                     1 if task.get("requires_approval") else 0,
+                    1 if task.get("simulate_failure") else 0,
                     task.get("approval_id"),
                     json.dumps(task.get("subtasks", [])),
                     json.dumps(task.get("agent_activity", [])),
                     json.dumps(task.get("generated_files", [])),
+                    json.dumps(task.get("file_changes", [])),
+                    json.dumps(task.get("verification_logs", [])),
+                    task.get("build_stage", "Planning"),
+                    task.get("stack_type"),
                     json.dumps(task.get("retrieved_docs", [])),
                     json.dumps(task["diagnosis"]) if task.get("diagnosis") else None,
                     task.get("result"),
@@ -321,10 +349,15 @@ class MemoryDB:
             "active_agent": r["active_agent"],
             "current_subtask": r["current_subtask"],
             "requires_approval": bool(r["requires_approval"]),
+            "simulate_failure": bool(r["simulate_failure"]) if "simulate_failure" in r.keys() else False,
             "approval_id": r["approval_id"],
             "subtasks": json.loads(r["subtasks"]),
             "agent_activity": json.loads(r["agent_activity"]),
             "generated_files": json.loads(r["generated_files"]),
+            "file_changes": json.loads(r["file_changes"]) if "file_changes" in r.keys() and r["file_changes"] else [],
+            "verification_logs": json.loads(r["verification_logs"]) if "verification_logs" in r.keys() and r["verification_logs"] else [],
+            "build_stage": r["build_stage"] if "build_stage" in r.keys() and r["build_stage"] else "Planning",
+            "stack_type": r["stack_type"] if "stack_type" in r.keys() else None,
             "retrieved_docs": json.loads(r["retrieved_docs"]),
             "diagnosis": json.loads(r["diagnosis"]) if r["diagnosis"] else None,
             "result": r["result"],

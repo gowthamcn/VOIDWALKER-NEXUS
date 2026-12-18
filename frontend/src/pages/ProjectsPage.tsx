@@ -1,7 +1,14 @@
 import { useRef, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { API_PATHS, apiRequest, exportProjectZip, PreviewStatusResponse } from '../services/api';
+import {
+  API_PATHS,
+  apiRequest,
+  exportProjectZip,
+  PreviewLogEntry,
+  PreviewStatusResponse,
+  streamGlobalEvents,
+} from '../services/api';
 import { getApiBaseUrl, setApiBaseUrl, useApiBaseUrl } from '../lib/api-config';
 import { formatBytes, formatDateTime, toList } from '../lib/backend-data';
 import { EmptyState, ErrorBanner, JsonView } from '../components/SharedUi';
@@ -38,7 +45,8 @@ function getFileTypeLabel(filename: string): string {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.py')) return 'Python';
   if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'TypeScript';
-  if (lower.endsWith('.js') || lower.endsWith('.jsx')) return 'JavaScript';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs')) return 'JavaScript';
+  if (lower.endsWith('.sql')) return 'SQL';
   if (lower.endsWith('.json')) return 'JSON';
   if (lower.endsWith('.md')) return 'Markdown';
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'HTML';
@@ -48,7 +56,7 @@ function getFileTypeLabel(filename: string): string {
 }
 
 function isCodeFile(filename: string): boolean {
-  return /\.(py|ts|tsx|js|jsx|json|html|css)$/i.test(filename);
+  return /\.(py|ts|tsx|js|jsx|mjs|sql|json|html|css)$/i.test(filename);
 }
 
 export function ProjectsPage() {
@@ -69,23 +77,37 @@ export function ProjectsPage() {
   const [showNewFileForm, setShowNewFileForm] = useState(false);
   const [newFileName, setNewFileName] = useState('');
   const [newFileContent, setNewFileContent] = useState('');
+  const [showNewFolderForm, setShowNewFolderForm] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [isEditingOpenFile, setIsEditingOpenFile] = useState(false);
   const [editBuffer, setEditBuffer] = useState('');
   const [fileError, setFileError] = useState<string | null>(null);
+  const [renamingFile, setRenamingFile] = useState<string | null>(null);
+  const [renameTargetName, setRenameTargetName] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
 
   const [exportingZip, setExportingZip] = useState(false);
   const [zipError, setZipError] = useState<string | null>(null);
   const [zipNotice, setZipNotice] = useState<string | null>(null);
 
-  const [previewOpenFor, setPreviewOpenFor] = useState<string | null>(null);
+  const [previewOpenFor, setPreviewOpenFor] = useState<string | null>(() =>
+    searchParams.get('preview') === '1' ? searchParams.get('project') : null
+  );
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewFrameNonce, setPreviewFrameNonce] = useState(1);
+  const [showPreviewLogs, setShowPreviewLogs] = useState(false);
   const previewSectionRef = useRef<HTMLDivElement | null>(null);
+  const lastPreviewVersionRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     const p = searchParams.get('project');
     const f = searchParams.get('file');
+    const prev = searchParams.get('preview');
     if (p) setSelectedId(p);
+    if (prev === '1' && p) {
+      setPreviewOpenFor(p);
+    }
     if (f) {
       setOpenFile(f);
       setIsEditingOpenFile(false);
@@ -103,6 +125,36 @@ export function ProjectsPage() {
     enabled: Boolean(selectedId),
   });
 
+  const foldersQuery = useQuery({
+    queryKey: ['project-folders', selectedId],
+    queryFn: () => apiRequest<{ project_id: string; folders: string[] }>(API_PATHS.projectFolders(selectedId!)),
+    enabled: Boolean(selectedId),
+  });
+
+  useEffect(() => {
+    return streamGlobalEvents((evt) => {
+      if (
+        evt.type === 'file_generated' ||
+        evt.type === 'preview_updated' ||
+        evt.type === 'task_completed' ||
+        evt.status === 'completed'
+      ) {
+        const targetProj = typeof evt.project_id === 'string' ? evt.project_id : null;
+        void queryClient.invalidateQueries({ queryKey: ['projects'] });
+        if (!targetProj || targetProj === selectedId) {
+          void queryClient.invalidateQueries({ queryKey: ['project-files'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-folders'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-file-content'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-status'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-preview-logs'] });
+          if (evt.type === 'preview_updated') {
+            setPreviewFrameNonce((n) => n + 1);
+          }
+        }
+      }
+    });
+  }, [queryClient, selectedId]);
+
   const isBinaryZipOpen = Boolean(openFile?.toLowerCase().endsWith('.zip'));
 
   const fileContentQuery = useQuery({
@@ -118,10 +170,30 @@ export function ProjectsPage() {
     queryKey: ['project-preview-status', selectedId],
     queryFn: () => apiRequest<PreviewStatusResponse>(API_PATHS.projectPreviewStatus(selectedId!)),
     enabled: Boolean(selectedId),
+    refetchInterval: (query) => (query.state.data?.status === 'running' ? 1500 : false),
+  });
+
+  useEffect(() => {
+    const data = previewStatusQuery.data;
+    if (!data?.project_id || data.status !== 'running' || !data.preview_version) return;
+    const prevVersion = lastPreviewVersionRef.current[data.project_id];
+    lastPreviewVersionRef.current[data.project_id] = data.preview_version;
+    if (prevVersion !== undefined && data.preview_version > prevVersion) {
+      setPreviewFrameNonce((n) => n + 1);
+    }
+  }, [previewStatusQuery.data]);
+
+  const previewLogsQuery = useQuery({
+    queryKey: ['project-preview-logs', selectedId],
+    queryFn: () =>
+      apiRequest<{ project_id: string; logs: PreviewLogEntry[] }>(API_PATHS.projectPreviewLogs(selectedId!)),
+    enabled: Boolean(selectedId && showPreviewLogs),
+    refetchInterval: showPreviewLogs && previewStatusQuery.data?.status === 'running' ? 2000 : false,
   });
 
   const projects = toList<ProjectItem>(projectsQuery.data);
   const files = toList<WorkspaceFile>(filesQuery.data);
+  const folders = foldersQuery.data?.folders || [];
 
   useEffect(() => {
     if (projects.length > 0 && selectedId && !projects.some((p) => p.project_id === selectedId)) {
@@ -185,11 +257,57 @@ export function ProjectsPage() {
       setIsEditingOpenFile(false);
       setOpenFile(vars.name);
       void queryClient.invalidateQueries({ queryKey: ['project-files', vars.targetProject] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders', vars.targetProject] });
       void queryClient.invalidateQueries({ queryKey: ['project-file-content', vars.targetProject, vars.name] });
+      void queryClient.invalidateQueries({ queryKey: ['project-preview-status', vars.targetProject] });
       void queryClient.invalidateQueries({ queryKey: ['projects'] });
+      setPreviewFrameNonce((n) => n + 1);
     },
     onError: (err) => {
       setFileError(err instanceof Error ? err.message : 'Failed to save file');
+    },
+  });
+
+  const createFolderMutation = useMutation({
+    mutationFn: ({ targetProject, folderPath }: { targetProject: string; folderPath: string }) =>
+      apiRequest<{ status: string; folder: string; folders: string[] }>(
+        API_PATHS.projectFolderCreate(targetProject),
+        {
+          method: 'POST',
+          body: JSON.stringify({ path: folderPath }),
+        }
+      ),
+    onSuccess: (_res, vars) => {
+      setFolderError(null);
+      setShowNewFolderForm(false);
+      setNewFolderName('');
+      void queryClient.invalidateQueries({ queryKey: ['project-folders', vars.targetProject] });
+    },
+    onError: (err) => {
+      setFolderError(err instanceof Error ? err.message : 'Failed to create folder');
+    },
+  });
+
+  const renameFileMutation = useMutation({
+    mutationFn: ({ targetProject, oldName, newName }: { targetProject: string; oldName: string; newName: string }) =>
+      apiRequest<{ old_name?: string; name: string }>(API_PATHS.projectFileRename(targetProject), {
+        method: 'PATCH',
+        body: JSON.stringify({ old_name: oldName, new_name: newName }),
+      }),
+    onSuccess: (res, vars) => {
+      setRenameError(null);
+      setRenamingFile(null);
+      setRenameTargetName('');
+      if (openFile === vars.oldName) {
+        setOpenFile(res.name || vars.newName);
+        setSearchParams({ project: vars.targetProject, file: res.name || vars.newName });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['project-files', vars.targetProject] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders', vars.targetProject] });
+      void queryClient.invalidateQueries({ queryKey: ['project-preview-status', vars.targetProject] });
+    },
+    onError: (err) => {
+      setRenameError(err instanceof Error ? err.message : 'Failed to rename file');
     },
   });
 
@@ -307,6 +425,7 @@ export function ProjectsPage() {
     void projectsQuery.refetch();
     if (selectedId) {
       void filesQuery.refetch();
+      void foldersQuery.refetch();
       void previewStatusQuery.refetch();
     }
   };
@@ -348,7 +467,7 @@ export function ProjectsPage() {
               type="text"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="e.g. Student Attendance System"
+              placeholder="e.g. Inventory API"
               className="w-full rounded-md bg-[#090D16] border border-slate-800 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
             />
           </div>
@@ -424,7 +543,7 @@ export function ProjectsPage() {
             </div>
           ) : projects.length === 0 ? (
             <EmptyState
-              title="No active projects"
+              title="No projects created yet."
               description="Create a project workspace above or restore a deleted workspace from Settings → Trash."
             />
           ) : (
@@ -579,6 +698,17 @@ export function ProjectsPage() {
                 <button
                   type="button"
                   onClick={() => {
+                    setShowNewFolderForm((v) => !v);
+                    setFolderError(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-xs text-slate-200 whitespace-nowrap shrink-0"
+                >
+                  <IconFolder className="w-3.5 h-3.5 text-sky-400" />
+                  New Folder
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     setShowNewFileForm((v) => !v);
                     setFileError(null);
                   }}
@@ -634,6 +764,51 @@ export function ProjectsPage() {
             </div>
           ) : null}
 
+          {showNewFolderForm && selectedId ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!newFolderName.trim()) {
+                  setFolderError('Folder path is required.');
+                  return;
+                }
+                createFolderMutation.mutate({
+                  targetProject: selectedId,
+                  folderPath: newFolderName.trim(),
+                });
+              }}
+              className="rounded-md border border-slate-800 bg-[#0B101B] p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">Create Workspace Folder</span>
+                <button
+                  type="button"
+                  onClick={() => setShowNewFolderForm(false)}
+                  className="text-xs text-slate-400 hover:text-slate-200"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  placeholder="e.g. docs or src/modules"
+                  className="flex-1 min-w-[200px] rounded bg-[#090D16] border border-slate-800 px-3 py-1.5 text-xs font-mono text-slate-100"
+                />
+                <button
+                  type="submit"
+                  disabled={createFolderMutation.isPending}
+                  className="px-3 py-1.5 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs whitespace-nowrap"
+                >
+                  {createFolderMutation.isPending ? 'Creating…' : 'Create Folder'}
+                </button>
+              </div>
+              {folderError ? <p className="text-xs text-rose-400 font-mono">{folderError}</p> : null}
+            </form>
+          ) : null}
+
           {showNewFileForm && selectedId ? (
             <form
               onSubmit={(e) => {
@@ -664,7 +839,7 @@ export function ProjectsPage() {
                 type="text"
                 value={newFileName}
                 onChange={(e) => setNewFileName(e.target.value)}
-                placeholder="e.g. index.html or css/styles.css"
+                placeholder="e.g. index.html or docs/ARCHITECTURE.md"
                 className="w-full rounded bg-[#090D16] border border-slate-800 px-3 py-1.5 text-xs font-mono text-slate-100"
               />
               <textarea
@@ -701,66 +876,153 @@ export function ProjectsPage() {
               message={filesQuery.error instanceof Error ? filesQuery.error.message : 'Unable to query workspace'}
               onRetry={() => void filesQuery.refetch()}
             />
-          ) : files.length === 0 ? (
+          ) : files.length === 0 && folders.length === 0 ? (
             <EmptyState
               title="This project has no files yet."
               description="Run a multi-agent task targeting this project—or click New File above—to create code, tests, and specifications."
             />
           ) : (
             <div className="space-y-4">
-              <div className="divide-y divide-slate-800/80 rounded-md border border-slate-800 bg-[#0B101B]">
+              {folders.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-slate-800/80 bg-[#0B101B] px-3 py-2">
+                  <span className="text-[11px] font-medium text-slate-400">Folders:</span>
+                  {folders.map((folder) => (
+                    <button
+                      key={folder}
+                      type="button"
+                      onClick={() => {
+                        setNewFileName(`${folder}/`);
+                        setShowNewFileForm(true);
+                        setFileError(null);
+                      }}
+                      title={`Create file inside ${folder}/`}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 border border-slate-700/80 text-[11px] font-mono text-sky-300 transition-colors"
+                    >
+                      <IconFolder className="w-3 h-3 text-sky-400" />
+                      {folder}/
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              {files.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Workspace folders are ready. Click a folder above or click New File to add files.
+                </p>
+              ) : null}
+
+              {files.length > 0 ? (
+                <div className="divide-y divide-slate-800/80 rounded-md border border-slate-800 bg-[#0B101B]">
                 {files.map((file) => {
                   const isFileOpen = openFile === file.name;
+                  const isRenaming = renamingFile === file.name;
                   const Icon = isCodeFile(file.name) ? IconFileCode : IconFileText;
                   return (
                     <div
                       key={file.name}
-                      className={`flex items-center justify-between gap-3 px-3.5 py-2.5 transition-colors ${
+                      className={`px-3.5 py-2.5 transition-colors space-y-2 ${
                         isFileOpen ? 'bg-sky-500/10' : 'hover:bg-slate-800/40'
                       }`}
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenFile(file.name);
-                          setIsEditingOpenFile(false);
-                          setSearchParams({ project: selectedId, file: file.name });
-                        }}
-                        className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
-                      >
-                        <Icon className="w-4 h-4 text-sky-400 shrink-0" />
-                        <span className="text-xs font-mono text-slate-100 truncate">{file.name}</span>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
-                          {getFileTypeLabel(file.name)}
-                        </span>
-                      </button>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                          {formatBytes(file.size)}
-                        </span>
-                        <a
-                          href={`${getApiBaseUrl()}${API_PATHS.projectFileContent(selectedId, file.name, true)}`}
-                          download={file.name}
-                          className="p-1 text-slate-400 hover:text-slate-100"
-                          title={`Download ${file.name}`}
-                        >
-                          <IconDownload className="w-3.5 h-3.5" />
-                        </a>
+                      <div className="flex items-center justify-between gap-3">
                         <button
                           type="button"
-                          onClick={() =>
-                            deleteFileMutation.mutate({ targetProject: selectedId, filename: file.name })
-                          }
-                          className="p-1 text-slate-500 hover:text-rose-400"
-                          title={`Delete ${file.name}`}
+                          onClick={() => {
+                            setOpenFile(file.name);
+                            setIsEditingOpenFile(false);
+                            setSearchParams({ project: selectedId, file: file.name });
+                          }}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
                         >
-                          <IconTrash className="w-3.5 h-3.5" />
+                          <Icon className="w-4 h-4 text-sky-400 shrink-0" />
+                          <span className="text-xs font-mono text-slate-100 truncate">{file.name}</span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">
+                            {getFileTypeLabel(file.name)}
+                          </span>
                         </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                            {formatBytes(file.size)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingFile(isRenaming ? null : file.name);
+                              setRenameTargetName(file.name);
+                              setRenameError(null);
+                            }}
+                            className="px-1.5 py-0.5 rounded border border-slate-800 bg-[#090D16] hover:border-slate-700 text-[10px] text-slate-300"
+                            title={`Rename ${file.name}`}
+                          >
+                            Rename
+                          </button>
+                          <a
+                            href={`${getApiBaseUrl()}${API_PATHS.projectFileContent(selectedId, file.name, true)}`}
+                            download={file.name}
+                            className="p-1 text-slate-400 hover:text-slate-100"
+                            title={`Download ${file.name}`}
+                          >
+                            <IconDownload className="w-3.5 h-3.5" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              deleteFileMutation.mutate({ targetProject: selectedId, filename: file.name })
+                            }
+                            className="p-1 text-slate-500 hover:text-rose-400"
+                            title={`Delete ${file.name}`}
+                          >
+                            <IconTrash className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
+                      {isRenaming ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!renameTargetName.trim()) {
+                              setRenameError('New filename is required.');
+                              return;
+                            }
+                            renameFileMutation.mutate({
+                              targetProject: selectedId,
+                              oldName: file.name,
+                              newName: renameTargetName.trim(),
+                            });
+                          }}
+                          className="flex flex-wrap items-center gap-2 pt-1"
+                        >
+                          <input
+                            type="text"
+                            value={renameTargetName}
+                            onChange={(e) => setRenameTargetName(e.target.value)}
+                            className="flex-1 min-w-[180px] rounded bg-[#090D16] border border-slate-700 px-2.5 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+                          />
+                          <button
+                            type="submit"
+                            disabled={renameFileMutation.isPending}
+                            className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-[11px]"
+                          >
+                            {renameFileMutation.isPending ? 'Saving…' : 'Save Name'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingFile(null);
+                              setRenameError(null);
+                            }}
+                            className="px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                          >
+                            Cancel
+                          </button>
+                          {renameError ? <p className="w-full text-[11px] text-rose-400 font-mono">{renameError}</p> : null}
+                        </form>
+                      ) : null}
                     </div>
                   );
                 })}
-              </div>
+                </div>
+              ) : null}
 
               {openFile ? (
                 <div className="space-y-2">
@@ -865,9 +1127,11 @@ export function ProjectsPage() {
                 >
                   {previewStatus?.status === 'running' ? 'Running' : 'Stopped'}
                 </span>
-                {previewStatus?.project_type ? (
+                {(previewStatus?.stack_type || previewStatus?.project_type) ? (
                   <span className="text-[11px] font-mono text-slate-400">
-                    ({previewStatus.project_type} · {previewStatus.entry_file})
+                    ({previewStatus.stack_type || previewStatus.project_type}
+                    {previewStatus.port ? ` · port ${previewStatus.port}` : ''} · {previewStatus.entry_file}
+                    {previewStatus.preview_version ? ` · v${previewStatus.preview_version}` : ''})
                   </span>
                 ) : null}
               </div>
@@ -877,7 +1141,7 @@ export function ProjectsPage() {
                 </p>
               ) : (
                 <p className="text-xs text-slate-400">
-                  {previewStatus?.reason || 'Static HTML/CSS/JS preview runtime confined strictly to project workspace.'}
+                  {previewStatus?.reason || 'Isolated preview runtime confined strictly to project workspace.'}
                 </p>
               )}
             </div>
@@ -922,6 +1186,13 @@ export function ProjectsPage() {
                 <IconRotateCcw className="w-3.5 h-3.5" />
                 Refresh Preview
               </button>
+              <button
+                type="button"
+                onClick={() => setShowPreviewLogs((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-xs text-slate-200 whitespace-nowrap shrink-0"
+              >
+                {showPreviewLogs ? 'Hide Logs' : 'Runtime Logs'}
+              </button>
               {previewAbsoluteUrl ? (
                 <a
                   href={`${previewAbsoluteUrl}${previewAbsoluteUrl.includes('?') ? '&' : '?'}v=${previewFrameNonce}`}
@@ -962,13 +1233,45 @@ export function ProjectsPage() {
             />
           ) : null}
 
+          {showPreviewLogs ? (
+            <div className="rounded-md border border-slate-800 bg-[#090D16] p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
+                <span>Runtime Logs ({previewStatus?.stack_type || previewStatus?.project_type || 'preview'})</span>
+                <button
+                  type="button"
+                  onClick={() => void previewLogsQuery.refetch()}
+                  className="text-sky-400 hover:underline"
+                >
+                  Refresh Logs
+                </button>
+              </div>
+              <div className="max-h-40 overflow-y-auto font-mono text-[11px] space-y-1">
+                {((previewLogsQuery.data?.logs && previewLogsQuery.data.logs.length > 0)
+                  ? previewLogsQuery.data.logs
+                  : previewStatus?.runtime_logs || []
+                ).length === 0 ? (
+                  <p className="text-slate-500">No runtime log lines emitted yet.</p>
+                ) : (
+                  (previewLogsQuery.data?.logs || previewStatus?.runtime_logs || []).map((entry, idx) => (
+                    <div
+                      key={idx}
+                      className={entry.stream === 'stderr' ? 'text-rose-300' : 'text-slate-300'}
+                    >
+                      <span className="text-slate-500">[{entry.stream || 'stdout'}]</span> {entry.message}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+
           {previewStatus?.status === 'running' && previewAbsoluteUrl ? (
             <div className="rounded-md border border-slate-800 bg-[#090D16] overflow-hidden">
               <iframe
                 key={`${selectedProject.project_id}-${previewFrameNonce}`}
                 title={`${selectedProject.label} Live Preview`}
                 src={`${previewAbsoluteUrl}${previewAbsoluteUrl.includes('?') ? '&' : '?'}v=${previewFrameNonce}`}
-                sandbox="allow-scripts allow-forms allow-modals"
+                sandbox="allow-scripts allow-forms allow-modals allow-same-origin allow-downloads"
                 className="w-full h-[520px] sm:h-[580px] border-0 bg-[#0b0f17]"
               />
             </div>
@@ -982,7 +1285,7 @@ export function ProjectsPage() {
               description={
                 previewStatus?.entry_exists
                   ? 'Click Run above to launch this workspace inside the embedded live preview frame.'
-                  : previewStatus?.reason || 'Generate an HTML/CSS/JS application or add an index.html file to preview.'
+                  : previewStatus?.reason || 'Generate an HTML/CSS/JS or full-stack application to preview.'
               }
             />
           ) : null}

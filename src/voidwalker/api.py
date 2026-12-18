@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .errors import NotFoundError, PathTraversalError, ProviderUnavailableError, ValidationError
+from .errors import ConflictError, NotFoundError, PathTraversalError, ProviderUnavailableError, ValidationError
 from .orchestrator import VoidwalkerOrchestrator
 
 
@@ -32,6 +32,16 @@ def create_app() -> Any:
     class FileSaveRequest(BaseModel):
         name: str = Field(..., min_length=1, max_length=256)
         content: str = Field(default="")
+
+    class FileRenameRequest(BaseModel):
+        old_name: str = Field(default="", max_length=256)
+        new_name: str = Field(default="", max_length=256)
+        from_name: str = Field(default="", alias="from", max_length=256)
+        to_name: str = Field(default="", alias="to", max_length=256)
+
+    class FolderCreateRequest(BaseModel):
+        path: str = Field(default="", max_length=256)
+        name: str = Field(default="", max_length=256)
 
     class TaskCreateRequest(BaseModel):
         project_id: str = Field(..., min_length=1)
@@ -82,6 +92,15 @@ def create_app() -> Any:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    from fastapi.responses import JSONResponse
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Any, exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content={"error": {"code": 500, "message": "Internal server error", "detail": str(exc)}},
+        )
 
     @app.get("/api/v1/health")
     def health() -> dict[str, Any]:
@@ -284,17 +303,72 @@ def create_app() -> Any:
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/v1/projects/{project_id}/folders")
+    def list_folders(project_id: str) -> dict[str, Any]:
+        try:
+            folders = orchestrator.list_folders(project_id)
+            return {"project_id": project_id, "folders": folders}
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/projects/{project_id}/folders")
+    def create_folder(project_id: str, payload: FolderCreateRequest) -> dict[str, Any]:
+        try:
+            target = (payload.path or payload.name).strip()
+            folders = orchestrator.create_folder(project_id, target)
+            orchestrator._publish_sse(
+                None,
+                {"type": "file_generated", "project_id": project_id, "folder": target},
+            )
+            return {"status": "created", "folder": target, "folders": folders}
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/v1/projects/{project_id}/files")
     def write_file(project_id: str, payload: FileSaveRequest) -> dict[str, Any]:
         try:
             proj = orchestrator.db.get_project(project_id)
             if not proj or proj.get("deleted_at") is not None:
                 raise NotFoundError(f"Active project not found: {project_id}")
-            return orchestrator.workspace.write_file(project_id, payload.name, payload.content)
+            saved = orchestrator.workspace.write_file(project_id, payload.name, payload.content)
+            orchestrator._publish_sse(
+                None,
+                {"type": "file_generated", "project_id": project_id, "files": [saved["name"]]},
+            )
+            return saved
         except NotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/projects/{project_id}/files/rename")
+    def rename_file(project_id: str, payload: FileRenameRequest) -> dict[str, Any]:
+        try:
+            proj = orchestrator.db.get_project(project_id)
+            if not proj or proj.get("deleted_at") is not None:
+                raise NotFoundError(f"Active project not found: {project_id}")
+            old_path = (payload.old_name or payload.from_name).strip()
+            new_path = (payload.new_name or payload.to_name).strip()
+            renamed = orchestrator.workspace.rename_file(project_id, old_path, new_path)
+            orchestrator._publish_sse(
+                None,
+                {"type": "file_generated", "project_id": project_id, "files": [renamed["name"]]},
+            )
+            return renamed
+        except NotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -507,13 +581,19 @@ def create_app() -> Any:
         finally:
             orchestrator.unsubscribe(sub_q, task_id)
 
+    SSE_HEADERS = {
+        "Cache-Control": "no-cache, no-transform",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
     @app.get("/api/v1/sse")
     async def sse_global() -> StreamingResponse:
-        return StreamingResponse(_event_stream(None), media_type="text/event-stream")
+        return StreamingResponse(_event_stream(None), media_type="text/event-stream", headers=SSE_HEADERS)
 
     @app.get("/api/v1/sse/{task_id}")
     async def sse_task(task_id: str) -> StreamingResponse:
-        return StreamingResponse(_event_stream(task_id), media_type="text/event-stream")
+        return StreamingResponse(_event_stream(task_id), media_type="text/event-stream", headers=SSE_HEADERS)
 
     return app
 
