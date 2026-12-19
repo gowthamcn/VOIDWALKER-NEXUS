@@ -656,8 +656,7 @@ export function repairWorkspaceDefects({
         try {
           JSON.parse(noTrailing);
           setUpdatedFile(modifiedFiles, fileChanges, failingFile, noTrailing, `Repaired invalid trailing comma in JSON (${failingFile})`);
-        } catch ifSnap {
-          void ifSnap;
+        } catch {
           if (snapshots && typeof snapshots[failingFile] === 'string') {
             setUpdatedFile(modifiedFiles, fileChanges, failingFile, snapshots[failingFile], `Restored valid JSON snapshot for ${failingFile}`);
           }

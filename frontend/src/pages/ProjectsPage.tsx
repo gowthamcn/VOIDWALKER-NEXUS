@@ -7,10 +7,12 @@ import {
   exportProjectZip,
   PreviewLogEntry,
   PreviewStatusResponse,
+  ProjectArchitectureResponse,
   streamGlobalEvents,
 } from '../services/api';
 import { getApiBaseUrl, setApiBaseUrl, useApiBaseUrl } from '../lib/api-config';
 import { formatBytes, formatDateTime, toList } from '../lib/backend-data';
+import { ArchitecturePanel } from '../components/ArchitecturePanel';
 import { EmptyState, ErrorBanner, JsonView } from '../components/SharedUi';
 import {
   IconDownload,
@@ -94,19 +96,27 @@ export function ProjectsPage() {
   const [previewOpenFor, setPreviewOpenFor] = useState<string | null>(() =>
     searchParams.get('preview') === '1' ? searchParams.get('project') : null
   );
+  const [architectureOpenFor, setArchitectureOpenFor] = useState<string | null>(() =>
+    searchParams.get('architecture') === '1' ? searchParams.get('project') : null
+  );
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewFrameNonce, setPreviewFrameNonce] = useState(1);
   const [showPreviewLogs, setShowPreviewLogs] = useState(false);
   const previewSectionRef = useRef<HTMLDivElement | null>(null);
+  const archSectionRef = useRef<HTMLDivElement | null>(null);
   const lastPreviewVersionRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     const p = searchParams.get('project');
     const f = searchParams.get('file');
     const prev = searchParams.get('preview');
+    const arch = searchParams.get('architecture');
     if (p) setSelectedId(p);
     if (prev === '1' && p) {
       setPreviewOpenFor(p);
+    }
+    if (arch === '1' && p) {
+      setArchitectureOpenFor(p);
     }
     if (f) {
       setOpenFile(f);
@@ -147,6 +157,7 @@ export function ProjectsPage() {
           void queryClient.invalidateQueries({ queryKey: ['project-file-content'] });
           void queryClient.invalidateQueries({ queryKey: ['project-preview-status'] });
           void queryClient.invalidateQueries({ queryKey: ['project-preview-logs'] });
+          void queryClient.invalidateQueries({ queryKey: ['project-architecture'] });
           if (evt.type === 'preview_updated') {
             setPreviewFrameNonce((n) => n + 1);
           }
@@ -189,6 +200,12 @@ export function ProjectsPage() {
       apiRequest<{ project_id: string; logs: PreviewLogEntry[] }>(API_PATHS.projectPreviewLogs(selectedId!)),
     enabled: Boolean(selectedId && showPreviewLogs),
     refetchInterval: showPreviewLogs && previewStatusQuery.data?.status === 'running' ? 2000 : false,
+  });
+
+  const projectArchitectureQuery = useQuery({
+    queryKey: ['project-architecture', selectedId],
+    queryFn: () => apiRequest<ProjectArchitectureResponse>(API_PATHS.projectArchitecture(selectedId!)),
+    enabled: Boolean(selectedId && architectureOpenFor === selectedId),
   });
 
   const projects = toList<ProjectItem>(projectsQuery.data);
@@ -366,6 +383,29 @@ export function ProjectsPage() {
       setPreviewError(err instanceof Error ? err.message : 'Failed to restart preview');
     },
   });
+
+  const syncArchitectureMutation = useMutation({
+    mutationFn: (projectId: string) =>
+      apiRequest<ProjectArchitectureResponse>(API_PATHS.projectArchitecture(projectId), {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    onSuccess: (data, projectId) => {
+      queryClient.setQueryData(['project-architecture', projectId], data);
+      void queryClient.invalidateQueries({ queryKey: ['project-files', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders', projectId] });
+      void queryClient.invalidateQueries({ queryKey: ['projects'] });
+    },
+  });
+
+  const handleViewArchitecture = (projectId: string) => {
+    setSelectedId(projectId);
+    setArchitectureOpenFor(projectId);
+    setSearchParams({ project: projectId, architecture: '1' });
+    window.setTimeout(() => {
+      archSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  };
 
   const selectedProject = projects.find((p) => p.project_id === selectedId) || null;
   const previewStatus = previewStatusQuery.data || null;
@@ -616,6 +656,17 @@ export function ProjectsPage() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => handleViewArchitecture(p.project_id)}
+                          className={`px-2 py-1 rounded text-xs border whitespace-nowrap shrink-0 transition-colors ${
+                            architectureOpenFor === p.project_id
+                              ? 'bg-teal-500/20 text-teal-200 border-teal-500/50 font-medium'
+                              : 'text-teal-300 border-teal-500/30 bg-teal-500/5 hover:bg-teal-500/15'
+                          }`}
+                        >
+                          Architecture
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => navigate(`/tasks?project=${encodeURIComponent(p.project_id)}`)}
                           className="px-2 py-1 rounded text-xs text-slate-300 border border-slate-800 bg-[#090D16] hover:border-slate-700 hover:text-slate-100 whitespace-nowrap shrink-0"
                         >
@@ -725,6 +776,17 @@ export function ProjectsPage() {
                 >
                   <IconDownload className="w-3.5 h-3.5 text-sky-400" />
                   {exportingZip ? 'Exporting…' : 'Export ZIP'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleViewArchitecture(selectedProject.project_id)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-xs whitespace-nowrap shrink-0 transition-colors ${
+                    architectureOpenFor === selectedProject.project_id
+                      ? 'border-teal-500/60 bg-teal-500/20 text-teal-200 font-medium'
+                      : 'border-teal-500/40 bg-teal-500/10 hover:bg-teal-500/20 text-teal-300'
+                  }`}
+                >
+                  Architecture
                 </button>
                 <button
                   type="button"
@@ -1290,6 +1352,44 @@ export function ProjectsPage() {
             />
           ) : null}
         </section>
+      ) : null}
+
+      {selectedProject && architectureOpenFor === selectedProject.project_id ? (
+        <div ref={archSectionRef}>
+          {projectArchitectureQuery.isLoading ? (
+            <div className="rounded-lg border border-teal-500/30 bg-[#0F1623] p-5 space-y-3">
+              <div className="h-4 w-56 rounded bg-slate-800 animate-pulse" />
+              <div className="h-24 w-full rounded bg-slate-800/70 animate-pulse" />
+            </div>
+          ) : projectArchitectureQuery.isError ? (
+            <ErrorBanner
+              title="Unable to Load Project Architecture"
+              message={
+                projectArchitectureQuery.error instanceof Error
+                  ? projectArchitectureQuery.error.message
+                  : 'Architecture inspection request failed'
+              }
+              onRetry={() => void projectArchitectureQuery.refetch()}
+            />
+          ) : projectArchitectureQuery.data?.architecture ? (
+            <ArchitecturePanel
+              architecture={projectArchitectureQuery.data.architecture}
+              projectId={selectedProject.project_id}
+              heading={`Project Architecture — ${selectedProject.label}`}
+              onOpenFile={(filePath) => {
+                setOpenFile(filePath);
+                setIsEditingOpenFile(false);
+                setSearchParams({ project: selectedProject.project_id, file: filePath });
+              }}
+              onSyncDocs={() => syncArchitectureMutation.mutate(selectedProject.project_id)}
+              isSyncingDocs={syncArchitectureMutation.isPending}
+              onClose={() => {
+                setArchitectureOpenFor(null);
+                setSearchParams({ project: selectedProject.project_id });
+              }}
+            />
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

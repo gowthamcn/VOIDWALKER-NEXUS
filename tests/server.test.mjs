@@ -1133,7 +1133,7 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     const html3 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/index.html`)).text();
     const js3 = await (await fetch(`${baseUrl}/api/v1/projects/${pidA}/files/frontend/app.js`)).text();
     assert.match(html3, /id="vw-search-input"/);
-    assert.match(js3, /applyVwSearchFilter/);
+    assert.match(js3, /applyDomFilter/);
 
     // Test 4: Collapsible sidebar ("Make the sidebar collapsible.")
     const t4 = await apiJson('/api/v1/tasks', {
@@ -1174,11 +1174,12 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     const recSeed = await apiJson(`/api/v1/projects/${pidA}/preview/app/api/records`, {
       method: 'POST',
       body: JSON.stringify({
-        code: 'REC-LIVE-01',
-        title: 'Live Preview Persistence Check',
-        category: 'Platform',
-        status: 'active',
-        owner: 'QA',
+        record_code: 'REC-LIVE-01',
+        name: 'Live Preview Persistence Check',
+        category: 'Frontend',
+        status: 'in_progress',
+        metric_value: 5,
+        extra_info: 'QA live check',
       }),
     });
     assert.equal(recSeed.status, 201);
@@ -1220,7 +1221,7 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     // Verify SQLite data survived post-run edit
     const recCheck = await apiJson(`/api/v1/projects/${pidA}/preview/app/api/records`);
     assert.equal(recCheck.status, 200);
-    assert.ok(recCheck.data.records.some((r) => r.code === 'REC-LIVE-01'));
+    assert.ok(recCheck.data.records.some((r) => r.record_code === 'REC-LIVE-01'));
 
     // Test 6: Inject a real JS syntax error -> "Fix the error in the application." heals it cleanly & serves valid JS
     await apiJson(`/api/v1/projects/${pidA}/files`, {
@@ -1280,6 +1281,56 @@ describe('VOIDWALKER Express API & Orchestration Integration Tests', () => {
     assert.ok(filesB.data.some((f) => f.name === 'index.html'));
 
     await apiJson(`/api/v1/projects/${pidA}/preview/stop`, { method: 'POST' });
+  });
+
+  it('J: populates project architecture automatically after completion and serves GET/POST /projects/:id/architecture', async () => {
+    const proj = await apiJson('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Inventory Architecture Target',
+        description: 'Warehouse inventory management app with suppliers and stock levels',
+      }),
+    });
+    assert.equal(proj.status, 200);
+    const pid = proj.data.project_id;
+
+    const buildRes = await apiJson('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: pid,
+        original_task: 'Build an inventory management application with supplier tracking and reports.',
+        execution_mode: 'autonomous',
+      }),
+    });
+    assert.equal(buildRes.status, 200);
+
+    const completed = await pollTaskUntil(buildRes.data.task_id, (t) => t.status === 'completed', 25000);
+    assert.ok(completed.architecture_preview, 'completed task should include architecture_preview');
+    assert.ok(typeof completed.architecture_preview.architecture_style === 'string' && completed.architecture_preview.architecture_style.length > 0);
+    assert.ok(typeof completed.architecture_preview.system_diagram === 'string' && completed.architecture_preview.system_diagram.includes('mermaid'));
+    assert.ok(typeof completed.architecture_preview.component_diagram === 'string' && completed.architecture_preview.component_diagram.includes('mermaid'));
+    assert.ok(Array.isArray(completed.architecture_preview.modules) && completed.architecture_preview.modules.length > 0);
+    assert.ok(Array.isArray(completed.architecture_preview.actual_files) && completed.architecture_preview.actual_files.length > 0);
+    assert.ok(completed.architecture_preview.tech_stack && completed.architecture_preview.tech_stack.frontend);
+
+    const getArch = await apiJson(`/api/v1/projects/${pid}/architecture`);
+    assert.equal(getArch.status, 200);
+    assert.equal(getArch.data.project_id, pid);
+    assert.ok(getArch.data.architecture);
+    assert.ok(Array.isArray(getArch.data.architecture.actual_files) && getArch.data.architecture.actual_files.length > 0);
+
+    const postArch = await apiJson(`/api/v1/projects/${pid}/architecture`, {
+      method: 'POST',
+      body: JSON.stringify({ goal: 'Sync full architecture docs for inventory app' }),
+    });
+    assert.equal(postArch.status, 200);
+    assert.equal(postArch.data.has_docs, true);
+    assert.ok(Array.isArray(postArch.data.architecture.doc_files) && postArch.data.architecture.doc_files.includes('docs/architecture/ARCHITECTURE.md'));
+
+    const archDocRes = await fetch(`${baseUrl}/api/v1/projects/${pid}/files/docs/architecture/ARCHITECTURE.md`);
+    assert.equal(archDocRes.status, 200);
+    const archDocText = await archDocRes.text();
+    assert.match(archDocText, /System Architecture/i);
   });
 });
 

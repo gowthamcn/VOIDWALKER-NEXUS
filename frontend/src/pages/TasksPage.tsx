@@ -1,9 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { API_PATHS, ArchitecturePreview, apiRequest, streamTaskEvents } from '../services/api';
+import {
+  API_PATHS,
+  ArchitecturePreview,
+  ProjectArchitectureResponse,
+  apiRequest,
+  streamTaskEvents,
+} from '../services/api';
 import { AGENT_LIST, formatDateTime, formatTimestamp, toList } from '../lib/backend-data';
 import { AgentPipelineBar, PipelineAgentState } from '../components/AgentPipelineBar';
+import { ArchitecturePanel } from '../components/ArchitecturePanel';
 import { AgentTag, EmptyState, ErrorBanner, StatusBadge } from '../components/SharedUi';
 import { IconCheck, IconPlay, IconRotateCcw, IconX } from '../components/Icons';
 
@@ -111,6 +118,8 @@ export function TasksPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [historyProjectFilter, setHistoryProjectFilter] = useState('all');
   const [showVerificationLogs, setShowVerificationLogs] = useState(false);
+  const [showPostCompletionArch, setShowPostCompletionArch] = useState(true);
+  const archSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const paramTask = searchParams.get('task');
@@ -180,6 +189,7 @@ export function TasksPage() {
   });
 
   useEffect(() => {
+    setShowPostCompletionArch(true);
     if (!selectedTaskId || typeof window === 'undefined') return;
     window.localStorage.setItem('vw_selected_task_id', selectedTaskId);
   }, [selectedTaskId]);
@@ -309,6 +319,21 @@ export function TasksPage() {
       void queryClient.invalidateQueries({ queryKey: ['tasks'] });
       void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+    },
+  });
+
+  const syncArchitectureMutation = useMutation({
+    mutationFn: ({ targetProjectId, taskGoal }: { targetProjectId: string; taskGoal?: string }) =>
+      apiRequest<ProjectArchitectureResponse>(API_PATHS.projectArchitecture(targetProjectId), {
+        method: 'POST',
+        body: JSON.stringify({ goal: taskGoal || '' }),
+      }),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ['task', activeSelectionId] });
+      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      void queryClient.invalidateQueries({ queryKey: ['project-files', vars.targetProjectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-folders', vars.targetProjectId] });
+      void queryClient.invalidateQueries({ queryKey: ['project-architecture', vars.targetProjectId] });
     },
   });
 
@@ -1009,18 +1034,34 @@ export function TasksPage() {
               {currentTask.result ? (
                 <div className="rounded border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200 font-mono flex flex-wrap items-center justify-between gap-2">
                   <span>{currentTask.result}</span>
-                  {(currentTask.preview_url || (currentTask.status === 'completed' && (currentTask.generated_files || []).some((f) => f.endsWith('.html')))) ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}&preview=1`)
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-sans font-semibold text-xs whitespace-nowrap"
-                    >
-                      <IconPlay className="w-3 h-3" />
-                      Open Live Preview
-                    </button>
-                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {currentTask.status === 'completed' && currentTask.architecture_preview ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowPostCompletionArch(true);
+                          window.setTimeout(() => {
+                            archSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }, 80);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-teal-500/50 bg-teal-500/15 hover:bg-teal-500/25 text-teal-200 font-sans font-semibold text-xs whitespace-nowrap"
+                      >
+                        View Architecture
+                      </button>
+                    ) : null}
+                    {(currentTask.preview_url || (currentTask.status === 'completed' && (currentTask.generated_files || []).some((f) => f.endsWith('.html')))) ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}&preview=1`)
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-sans font-semibold text-xs whitespace-nowrap"
+                      >
+                        <IconPlay className="w-3 h-3" />
+                        Open Live Preview
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
 
@@ -1031,6 +1072,47 @@ export function TasksPage() {
               ) : null}
             </section>
           </div>
+
+          {currentTask.status === 'completed' && currentTask.architecture_preview ? (
+            <div ref={archSectionRef}>
+              {showPostCompletionArch ? (
+                <ArchitecturePanel
+                  architecture={currentTask.architecture_preview}
+                  projectId={currentTask.project_id}
+                  heading={`Project Architecture — ${projectLabelMap.get(currentTask.project_id) || currentTask.project_id}`}
+                  onOpenFile={(filePath) =>
+                    navigate(
+                      `/projects?project=${encodeURIComponent(currentTask.project_id)}&file=${encodeURIComponent(filePath)}`
+                    )
+                  }
+                  onSyncDocs={() =>
+                    syncArchitectureMutation.mutate({
+                      targetProjectId: currentTask.project_id,
+                      taskGoal: currentTask.original_task,
+                    })
+                  }
+                  isSyncingDocs={syncArchitectureMutation.isPending}
+                  onOpenFullView={() =>
+                    navigate(`/projects?project=${encodeURIComponent(currentTask.project_id)}&architecture=1`)
+                  }
+                  onClose={() => setShowPostCompletionArch(false)}
+                />
+              ) : (
+                <div className="rounded-lg border border-teal-500/30 bg-[#0F1623] px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="text-xs text-slate-300">
+                    Architecture summary ready ({currentTask.architecture_preview.architecture_style}).
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPostCompletionArch(true)}
+                    className="px-2.5 py-1 rounded border border-teal-500/40 bg-teal-500/15 hover:bg-teal-500/25 text-xs font-medium text-teal-200 whitespace-nowrap"
+                  >
+                    Show Project Architecture
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

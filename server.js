@@ -3241,6 +3241,29 @@ function runSelfCorrectionStep(t, testerIdx, selected, ctx) {
   });
 }
 
+function buildLiveProjectArchitecture(projectId, preferredGoal = '') {
+  const proj = projects.get(projectId);
+  const filesMap = projectFiles.get(projectId) || new Map();
+  const existingFiles = Array.from(filesMap.keys()).sort();
+  const priorTasks = getPriorProjectTasks(projectId, null);
+  const goal =
+    String(preferredGoal || '').trim() ||
+    priorTasks[0]?.original_task ||
+    proj?.description ||
+    proj?.label ||
+    'Project Architecture';
+  const docPaths = existingFiles.filter((f) => f.startsWith('docs/architecture/') && f.endsWith('.md'));
+  return buildArchitecturePreview({
+    projectId,
+    goal,
+    projectLabel: proj?.label || '',
+    projectDescription: proj?.description || '',
+    existingFiles,
+    priorTasks,
+    docPaths,
+  });
+}
+
 function finalizeTaskCompleted(t) {
   clearTaskTimers(t.task_id);
   const now = Date.now() / 1000;
@@ -3257,6 +3280,7 @@ function finalizeTaskCompleted(t) {
   t.current_subtask = 'Completed across selected agent stages';
   t.result = summaryText;
   t.updated_at = now;
+  t.architecture_preview = buildLiveProjectArchitecture(t.project_id, t.original_task);
   const pStatus = buildPreviewStatusPayload(t.project_id, projects.get(t.project_id));
   t.preview_url = pStatus.preview_url || t.preview_url || null;
   t.preview_version = pStatus.preview_version;
@@ -3288,6 +3312,7 @@ function finalizeTaskCompleted(t) {
     stack_type: t.stack_type || null,
     preview_url: t.preview_url,
     preview_version: t.preview_version,
+    architecture_preview: t.architecture_preview,
   });
 }
 
@@ -3926,6 +3951,108 @@ app.delete('/api/v1/projects/:projectId/files/*', (req, res) => {
   });
   void syncRunningPreviewAfterChange(projectId, [filename], null);
   return res.json({ status: 'deleted', name: filename });
+});
+
+app.get('/api/v1/projects/:projectId/architecture', (req, res) => {
+  const { projectId } = req.params;
+  const project = projects.get(projectId);
+  if (!project) {
+    return apiError(res, 404, 'Project not found');
+  }
+  const filesMap = projectFiles.get(projectId) || new Map();
+  const existingFiles = Array.from(filesMap.keys()).sort();
+  const priorTasks = getPriorProjectTasks(projectId, null);
+  const goal = priorTasks[0]?.original_task || project.description || project.label || 'Project Architecture';
+  const architecture = buildLiveProjectArchitecture(projectId, goal);
+  const domain = analyzeProjectDomain(goal, project.label || '', project.description || '', existingFiles, priorTasks);
+  const existingDocs = readExistingArchitectureDocs(projectId);
+  const review = Object.keys(existingDocs).length > 0 ? reviewArchitectureDocs(existingDocs, domain, existingFiles) : null;
+  return res.json({
+    project_id: projectId,
+    project_name: project.label,
+    has_docs: architecture.doc_files.length > 0,
+    architecture,
+    architecture_review: review,
+  });
+});
+
+app.post('/api/v1/projects/:projectId/architecture', (req, res) => {
+  const { projectId } = req.params;
+  const project = projects.get(projectId);
+  if (!project) {
+    return apiError(res, 404, 'Project not found');
+  }
+  const now = Date.now() / 1000;
+  const filesMap = projectFiles.get(projectId) || new Map();
+  const existingFiles = Array.from(filesMap.keys()).sort();
+  const existingDocs = readExistingArchitectureDocs(projectId);
+  const priorTasks = getPriorProjectTasks(projectId, null);
+  const goal =
+    String(req.body?.goal || '').trim() ||
+    priorTasks[0]?.original_task ||
+    project.description ||
+    project.label ||
+    'Design system architecture';
+  const isUpdate = Object.keys(existingDocs).length > 0;
+  const docsMap = generateArchitectureDocs({
+    projectId,
+    goal,
+    projectLabel: project.label || '',
+    projectDescription: project.description || '',
+    existingFiles,
+    priorTasks,
+    selectedAgents: ['planner', 'researcher', 'architect', 'reviewer', 'memory'],
+    modificationFeedback: '',
+    isUpdate,
+    existingDocs,
+  });
+  syncWorkspaceFolderToDisk(projectId, 'docs/architecture');
+  const docPaths = [];
+  for (const [docPath, docContent] of Object.entries(docsMap)) {
+    writeWorkspaceFile(projectId, docPath, { content: docContent, updatedAt: now });
+    docPaths.push(docPath);
+  }
+  syncProjectReadme(projectId, {
+    goal,
+    tested: priorTasks.some((p) => p.original_task),
+    selectedAgents: ['planner', 'researcher', 'architect', 'reviewer', 'memory'],
+    priorTasks,
+  });
+  ensureDiskWorkspaceSynced(projectId);
+  const updatedFiles = Array.from((projectFiles.get(projectId) || new Map()).keys()).sort();
+  const architecture = buildArchitecturePreview({
+    projectId,
+    goal,
+    projectLabel: project.label || '',
+    projectDescription: project.description || '',
+    existingFiles: updatedFiles,
+    priorTasks,
+    docPaths,
+  });
+  const domain = analyzeProjectDomain(goal, project.label || '', project.description || '', updatedFiles, priorTasks);
+  const review = reviewArchitectureDocs(docsMap, domain, updatedFiles);
+  addTimelineEvent({
+    task_id: null,
+    project_id: projectId,
+    type: 'file_generated',
+    agent: 'architect',
+    title: `${isUpdate ? 'Updated' : 'Generated'} ${docPaths.length} architecture docs`,
+    detail: docPaths.join(', '),
+  });
+  schedulePersist();
+  broadcastEvent(null, {
+    type: 'file_generated',
+    project_id: projectId,
+    files: [...docPaths, 'README.md'],
+  });
+  return res.json({
+    status: 'ok',
+    project_id: projectId,
+    has_docs: true,
+    generated_docs: [...docPaths, 'README.md'],
+    architecture,
+    architecture_review: review,
+  });
 });
 
 // ── Live Project Preview Endpoints ─────────────────────────────────────────

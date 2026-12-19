@@ -20,6 +20,8 @@ export const API_PATHS = {
     `/api/v1/projects/${encodeURIComponent(projectId)}?permanent=true`,
   projectRestore: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/restore`,
   projectExport: (projectId: string) => `/api/v1/projects/${encodeURIComponent(projectId)}/export`,
+  projectArchitecture: (projectId: string) =>
+    `/api/v1/projects/${encodeURIComponent(projectId)}/architecture`,
   projectPreviewStatus: (projectId: string) =>
     `/api/v1/projects/${encodeURIComponent(projectId)}/preview/status`,
   projectPreviewStart: (projectId: string) =>
@@ -76,10 +78,30 @@ export interface ArchitecturePreview {
   needs_backend_api: boolean;
   needs_database: boolean;
   system_diagram: string;
+  component_diagram?: string;
+  sequence_diagram?: string;
   er_diagram?: string;
+  deployment_diagram?: string;
+  modules?: Array<{ name: string; purpose: string; deps: string }>;
+  endpoints?: Array<{ method: string; path: string; purpose: string }>;
+  entities?: Array<{ name: string; pk: string; fields: string[]; rels: string }>;
   folder_structure: string[];
+  actual_files?: string[];
   doc_files: string[];
   modification_feedback?: string | null;
+}
+
+export interface ProjectArchitectureResponse {
+  project_id: string;
+  project_name: string;
+  has_docs: boolean;
+  architecture: ArchitecturePreview;
+  architecture_review?: {
+    passed: boolean;
+    score: number;
+    checks: Array<{ name: string; passed: boolean; detail: string }>;
+    findings?: string[];
+  } | null;
 }
 
 export async function apiRequest<T = unknown>(

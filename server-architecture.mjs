@@ -1544,8 +1544,9 @@ export function buildArchitecturePreview({
     modificationFeedback
   );
   const profile = buildDomainProfile(domain);
+  const actualFiles = Array.from(new Set(Array.isArray(existingFiles) ? existingFiles : [])).sort();
   const structure = Array.from(
-    new Set([...docPaths, ...profile.plannedStructure, 'README.md'])
+    new Set([...docPaths, ...profile.plannedStructure, ...actualFiles, 'README.md'])
   );
 
   return {
@@ -1557,8 +1558,15 @@ export function buildArchitecturePreview({
     needs_backend_api: domain.needsBackendApi,
     needs_database: domain.needsDatabase,
     system_diagram: buildSystemDiagram(domain),
+    component_diagram: buildComponentDiagram(domain),
+    sequence_diagram: buildSequenceDiagram(domain),
     er_diagram: domain.needsDatabase ? buildErDiagram(domain, profile) : '',
+    deployment_diagram: buildDeploymentDiagram(domain),
+    modules: profile.modules,
+    endpoints: domain.needsBackendApi ? profile.endpoints : [],
+    entities: domain.needsDatabase ? profile.entities : [],
     folder_structure: structure,
+    actual_files: actualFiles,
     doc_files: docPaths,
     modification_feedback: modificationFeedback || null,
   };
